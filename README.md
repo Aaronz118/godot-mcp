@@ -1,188 +1,82 @@
-# Godot MCP
+# Godot MCP (MMORPG fork)
 
-[![Github-sponsors](https://img.shields.io/badge/sponsor-30363D?style=for-the-badge&logo=GitHub-Sponsors&logoColor=#EA4AAA)](https://github.com/sponsors/Coding-Solo)
+A Model Context Protocol (MCP) server for working on a Godot 4.x project with an AI agent.
 
-[![](https://badge.mcpx.dev?type=server 'MCP Server')](https://modelcontextprotocol.io/introduction)
-[![Made with Godot](https://img.shields.io/badge/Made%20with-Godot-478CBF?style=flat&logo=godot%20engine&logoColor=white)](https://godotengine.org)
-[![](https://img.shields.io/badge/Node.js-339933?style=flat&logo=nodedotjs&logoColor=white 'Node.js')](https://nodejs.org/en/download/)
-[![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
+This is a fork of [Coding-Solo/godot-mcp](https://github.com/Coding-Solo/godot-mcp) (MIT), extended for
+iterative 2D/2.5D content work. The base repo could create scenes and add nodes but couldn't **read
+anything back** — every edit was blind. This fork adds the full read/write/verify loop plus tilemap and
+signal tooling:
 
-[![](https://img.shields.io/github/last-commit/Coding-Solo/godot-mcp 'Last Commit')](https://github.com/Coding-Solo/godot-mcp/commits/main)
-[![](https://img.shields.io/github/stars/Coding-Solo/godot-mcp 'Stars')](https://github.com/Coding-Solo/godot-mcp/stargazers)
-[![](https://img.shields.io/github/forks/Coding-Solo/godot-mcp 'Forks')](https://github.com/Coding-Solo/godot-mcp/network/members)
-[![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
+- **Read**: parse any scene into a node-tree JSON, read scripts with metadata
+- **Write**: create/overwrite/line-edit scripts with visible diffs; batch-add nodes in one save
+- **Verify**: run the project headless and get back *classified* errors/warnings (not a raw log);
+  statically scan for broken `res://` references and orphaned `.import` files
+- **World content**: read, set, fill, copy, and paste TileMap/TileMapLayer cells
+- **Signals**: list, connect, disconnect, and test-emit signals, persisted into the scene file
 
-
-```text
-                           (((((((             (((((((
-                        (((((((((((           (((((((((((
-                        (((((((((((((       (((((((((((((
-                        (((((((((((((((((((((((((((((((((
-                        (((((((((((((((((((((((((((((((((
-         (((((      (((((((((((((((((((((((((((((((((((((((((      (((((
-       (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-     ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-    ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-      (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-        (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-         (((((((((((@@@@@@@(((((((((((((((((((((((((((@@@@@@@(((((((((((
-         (((((((((@@@@,,,,,@@@(((((((((((((((((((((@@@,,,,,@@@@(((((((((
-         ((((((((@@@,,,,,,,,,@@(((((((@@@@@(((((((@@,,,,,,,,,@@@((((((((
-         ((((((((@@@,,,,,,,,,@@(((((((@@@@@(((((((@@,,,,,,,,,@@@((((((((
-         (((((((((@@@,,,,,,,@@((((((((@@@@@((((((((@@,,,,,,,@@@(((((((((
-         ((((((((((((@@@@@@(((((((((((@@@@@(((((((((((@@@@@@((((((((((((
-         (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-         (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-         @@@@@@@@@@@@@((((((((((((@@@@@@@@@@@@@((((((((((((@@@@@@@@@@@@@
-         ((((((((( @@@(((((((((((@@(((((((((((@@(((((((((((@@@ (((((((((
-         (((((((((( @@((((((((((@@@(((((((((((@@@((((((((((@@ ((((((((((
-          (((((((((((@@@@@@@@@@@@@@(((((((((((@@@@@@@@@@@@@@(((((((((((
-           (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((
-              (((((((((((((((((((((((((((((((((((((((((((((((((((((
-                 (((((((((((((((((((((((((((((((((((((((((((((((
-                        (((((((((((((((((((((((((((((((((
-
-
-                          /$$      /$$  /$$$$$$  /$$$$$$$
-                         | $$$    /$$$ /$$__  $$| $$__  $$
-                         | $$$$  /$$$$| $$  \__/| $$  \ $$
-                         | $$ $$/$$ $$| $$      | $$$$$$$/
-                         | $$  $$$| $$| $$      | $$____/
-                         | $$\  $ | $$| $$    $$| $$
-                         | $$ \/  | $$|  $$$$$$/| $$
-                         |__/     |__/ \______/ |__/
-```
-
-A Model Context Protocol (MCP) server for interacting with the Godot game engine.
-
-## Introduction
-
-Godot MCP enables AI agents to launch the Godot editor, run projects, capture debug output, and control project execution. This direct feedback loop helps agents understand what works and what doesn't in real Godot projects, leading to better code generation and debugging assistance.
-
-## Features
-
-- **Launch Godot Editor**: Open the Godot editor for a specific project
-- **Run Godot Projects**: Execute Godot projects in debug mode
-- **Capture Debug Output**: Retrieve console output and error messages
-- **Control Execution**: Start and stop Godot projects programmatically
-- **Get Godot Version**: Retrieve the installed Godot version
-- **List Godot Projects**: Find Godot projects in a specified directory
-- **Project Analysis**: Get detailed information about project structure
-- **Scene Management**:
-  - Create new scenes with specified root node types
-  - Add nodes to existing scenes with customizable properties
-  - Load sprites and textures into Sprite2D nodes
-  - Export 3D scenes as MeshLibrary resources for GridMap
-  - Save scenes with options for creating variants
-- **UID Management** (for Godot 4.4+):
-  - Get UID for specific files
-  - Update UID references by resaving resources
+All new tools return structured JSON. Destructive operations (overwriting an existing script) require an
+explicit confirmation parameter. Transport is stdio only — no network port, local by design.
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) installed on your system
+- [Godot Engine](https://godotengine.org/download) 4.x installed (TileMapLayer tools need 4.3+; UID tools need 4.4+)
 - Node.js (>=18.0.0) and npm
 - An AI agent that supports MCP
 
-## Quick Start
+## Setup
+
+Build from source (this fork is not published to npm):
+
+```bash
+git clone <your-fork-url> godot-mcp
+cd godot-mcp
+npm install
+npm run build
+```
 
 ### Claude Code
 
 ```bash
-claude mcp add godot -- npx @coding-solo/godot-mcp
+claude mcp add godot -e GODOT_PATH=/path/to/godot -- node /absolute/path/to/godot-mcp/build/index.js
 ```
 
-That's it. Restart Claude Code and your Godot MCP tools are available.
+On macOS the Godot path is typically `/Applications/Godot.app/Contents/MacOS/Godot`. Omit
+`-e GODOT_PATH=...` to let the server auto-detect common install locations. Restart Claude Code
+afterwards and the tools are available.
 
-With environment variables:
+### Claude Desktop
 
-```bash
-claude mcp add godot -e GODOT_PATH=/path/to/godot -e DEBUG=true -- npx @coding-solo/godot-mcp
-```
-
-<details>
-<summary><strong>Cline</strong></summary>
-
-Add to your Cline MCP settings file (`~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`):
+Add to `claude_desktop_config.json`
+(macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`,
+Windows: `%APPDATA%\Claude\claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "godot": {
-      "command": "npx",
-      "args": ["@coding-solo/godot-mcp"],
+      "command": "node",
+      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
       "env": {
-        "DEBUG": "true"
-      },
-      "disabled": false,
-      "autoApprove": [
-        "launch_editor",
-        "run_project",
-        "get_debug_output",
-        "stop_project",
-        "get_godot_version",
-        "list_projects",
-        "get_project_info",
-        "create_scene",
-        "add_node",
-        "load_sprite",
-        "export_mesh_library",
-        "save_scene",
-        "get_uid",
-        "update_project_uids"
-      ]
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Cursor</strong></summary>
-
-**Using the Cursor UI:**
-
-1. Go to **Cursor Settings** > **Features** > **MCP**
-2. Click on the **+ Add New MCP Server** button
-3. Fill out the form:
-   - Name: `godot`
-   - Type: `command`
-   - Command: `npx @coding-solo/godot-mcp`
-4. Click "Add"
-5. You may need to press the refresh button in the top right corner of the MCP server card to populate the tool list
-
-**Using Project-Specific Configuration:**
-
-Create a file at `.cursor/mcp.json` in your project directory:
-
-```json
-{
-  "mcpServers": {
-    "godot": {
-      "command": "npx",
-      "args": ["@coding-solo/godot-mcp"],
-      "env": {
-        "DEBUG": "true"
+        "GODOT_PATH": "/Applications/Godot.app/Contents/MacOS/Godot"
       }
     }
   }
 }
 ```
 
-</details>
+Restart Claude Desktop after editing the config.
 
 <details>
-<summary><strong>Other MCP Clients</strong></summary>
+<summary><strong>Other MCP clients</strong></summary>
 
-For any MCP-compatible client, use this configuration:
+Any MCP-compatible client works with the equivalent stdio configuration:
 
 ```json
 {
   "mcpServers": {
     "godot": {
-      "command": "npx",
-      "args": ["@coding-solo/godot-mcp"],
+      "command": "node",
+      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
       "env": {
         "GODOT_PATH": "/path/to/godot",
         "DEBUG": "true"
@@ -194,53 +88,104 @@ For any MCP-compatible client, use this configuration:
 
 </details>
 
-### Environment Variables
+### Environment variables
 
 | Variable | Description |
 |----------|-------------|
 | `GODOT_PATH` | Path to the Godot executable (overrides automatic detection) |
 | `DEBUG` | Set to `"true"` to enable detailed server-side debug logging |
 
-<details>
-<summary><strong>Building from Source</strong></summary>
+## Tools
 
-```bash
-git clone https://github.com/Coding-Solo/godot-mcp.git
-cd godot-mcp
-npm install
-npm run build
-```
+Every tool takes `projectPath` (the directory containing `project.godot`). Scene/script paths are
+relative to the project (a `res://` prefix is also accepted). Node paths use the `root/Child/Grandchild`
+convention, where `root` is the scene root.
 
-Then point your MCP client to `build/index.js` instead of using `npx`.
+### Read/write loop
 
-</details>
+| Tool | Description |
+|------|-------------|
+| `read_scene` | Parse a `.tscn` into a node-tree JSON: names, types, per-node properties set in the scene, groups, instanced sub-scenes, and signal connections. No scripts are executed. |
+| `read_script` | Read a `.gd` file: content plus metadata (`class_name`, `extends`, signals, functions, exported vars). |
+| `write_script` | Create a `.gd` file (directories auto-created). Overwriting an existing file is refused unless `confirmOverwrite: true`. |
+| `edit_script` | Replace a 1-based inclusive line range; returns a unified diff of the change. `lineEnd = lineStart - 1` inserts; empty `newText` deletes. |
+| `batch_add_nodes` | Add many nodes in one load+save. Later entries can parent to earlier ones. `[x, y]` property values become `Vector2`/`Vector2i`/`Vector3`/`Color` where the property expects one; `res://` strings load resources. |
 
+### Verify loop
+
+| Tool | Description |
+|------|-------------|
+| `run_and_verify` | Run the project (or one scene) headless until exit or `timeoutMs` (default 15s). Returns exit code, classified `errors` / `warnings` (with `at:` source locations attached) and `prints`, instead of a raw dump. `quitAfterFrames` maps to Godot's `--quit-after`. `includeSceneTree: true` also returns the runtime node tree (instanced sub-scenes expanded, `_ready` executed). Timing out is normal for a game with no quit condition. |
+| `validate_project` | Static scan: missing `ext_resource` paths in `.tscn`/`.tres`, broken `preload()`/`load()` literals in `.gd` files, dead `res://` references in `project.godot`, and orphaned `.import` files. |
+
+### Tilemap tools
+
+All tilemap tools work on both `TileMap` (pass `layer`, default 0) and `TileMapLayer` nodes. Cells are
+`{x, y, source, atlas: [ax, ay], alt}` where `source` is the TileSet source id; `source: -1` erases.
+Region parameters are `[x, y, width, height]` in cell coordinates, capped at 16384 cells per call.
+
+| Tool | Description |
+|------|-------------|
+| `tilemap_read` | Read non-empty cells in a region (defaults to the used rect). |
+| `tilemap_set_cells` | Set or erase a list of cells and save the scene. |
+| `tilemap_fill_rect` | Fill (or erase) a rectangle with one tile and save. |
+| `tilemap_copy` | Copy a region as a template with origin-relative coordinates. |
+| `tilemap_paste` | Paste a template at a position — may target a different scene or node. `clear: true` erases the full template rectangle first. |
+
+### Signal tools
+
+| Tool | Description |
+|------|-------------|
+| `signal_list` | List a node's signals (built-in and script-defined) with argument names/types and existing connections. |
+| `signal_connect` | Connect `sourceNodePath.signalName` to `targetNodePath.targetMethod` and persist it in the `.tscn`. Warns if the target method doesn't exist yet. |
+| `signal_disconnect` | Remove a persisted connection. |
+| `signal_emit` | Instantiate the scene (running `_ready`, with connections live) and emit a signal with optional args for testing. Handler prints/errors come back in the result. |
+
+### Base tools (inherited from upstream)
+
+`launch_editor`, `run_project`, `get_debug_output`, `stop_project`, `get_godot_version`,
+`list_projects`, `get_project_info`, `create_scene`, `add_node`, `load_sprite`,
+`export_mesh_library`, `save_scene`, `get_uid`, `update_project_uids` — unchanged; see the
+[upstream README](https://github.com/Coding-Solo/godot-mcp) for details.
+
+## Typical dev loop
+
+1. `read_scene` / `read_script` — see what's actually there, don't guess
+2. `edit_script` / `write_script` / `batch_add_nodes` / tilemap tools — make the change
+3. `run_and_verify` — run headless, check classified errors
+4. `validate_project` — confirm no references broke
 
 ## Architecture
 
-The Godot MCP server uses a bundled GDScript approach for complex operations:
+Unchanged from upstream:
 
-1. **Direct Commands**: Simple operations like launching the editor or getting project info use Godot's built-in CLI commands directly.
-2. **Bundled Operations Script**: Complex operations like creating scenes or adding nodes use a single, comprehensive GDScript file (`godot_operations.gd`) that handles all operations.
+1. **Direct CLI commands** for simple operations (launch editor, run project, version checks) and
+   pure-filesystem operations (script read/write/edit, project validation).
+2. **Bundled operations script** (`src/scripts/godot_operations.gd`) for anything needing the engine:
+   the server invokes `godot --headless --script godot_operations.gd <operation> <json_params>` inside
+   the target project. New operations print a single `GODOT_MCP_RESULT:` JSON line the server parses,
+   so tool output stays structured.
 
-The bundled script accepts operation type and parameters as JSON, allowing for flexible and dynamic operation execution without generating temporary files for each operation.
+No temporary files are generated per operation, and the server never opens a network port.
+
+## Testing
+
+`npm test` runs an end-to-end suite ([tests/e2e.mjs](tests/e2e.mjs)) that builds a scratch Godot
+project in your temp directory, drives the real MCP server over stdio, and exercises every tool —
+including failure paths (overwrite refusal, region caps, invalid class names, broken-reference
+detection). Requires a local Godot 4.x install (`GODOT_PATH` or auto-detection) and a prior
+`npm run build`.
 
 ## Troubleshooting
 
-- **Godot Not Found**: Set the `GODOT_PATH` environment variable to your Godot executable path
-- **Connection Issues**: Ensure the server is running and restart your AI assistant
-- **Invalid Project Path**: Ensure the path points to a directory containing a `project.godot` file
-- **Build Issues**: Make sure all dependencies are installed by running `npm install`
-
-<details>
-<summary><strong>Cursor-Specific Issues</strong></summary>
-
-- Ensure the MCP server shows up and is enabled in Cursor settings (Settings > MCP)
-- MCP tools can only be run using the Agent chat profile (Cursor Pro or Business subscription)
-- Use "Yolo Mode" to automatically run MCP tool requests
-
-</details>
+- **Godot not found**: set `GODOT_PATH` to your Godot executable
+- **Invalid project path**: the path must point to a directory containing `project.godot`
+- **Tilemap tools fail on a `TileMap`**: check the `layer` index against the TileMap's layer count
+- **`run_and_verify` always times out**: that's expected for a game loop with no quit condition — set
+  `quitAfterFrames`, or treat the timeout as a successful bounded run
+- **Build issues**: run `npm install`, then `npm run build`
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT — see [LICENSE](LICENSE). Forked from
+[Coding-Solo/godot-mcp](https://github.com/Coding-Solo/godot-mcp) by Solomon Elias, also MIT.

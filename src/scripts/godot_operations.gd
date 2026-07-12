@@ -71,6 +71,30 @@ func _init():
             get_uid(params)
         "resave_resources":
             resave_resources(params)
+        "read_scene":
+            read_scene(params)
+        "get_runtime_scene_tree":
+            get_runtime_scene_tree(params)
+        "batch_add_nodes":
+            batch_add_nodes(params)
+        "tilemap_read":
+            tilemap_read(params)
+        "tilemap_set_cells":
+            tilemap_set_cells(params)
+        "tilemap_fill_rect":
+            tilemap_fill_rect(params)
+        "tilemap_copy":
+            tilemap_copy(params)
+        "tilemap_paste":
+            tilemap_paste(params)
+        "signal_list":
+            signal_list(params)
+        "signal_connect":
+            signal_connect(params)
+        "signal_disconnect":
+            signal_disconnect(params)
+        "signal_emit":
+            signal_emit(params)
         _:
             log_error("Unknown operation: " + operation)
             quit(1)
@@ -1184,3 +1208,624 @@ func save_scene(params):
             printerr("Failed to save scene: " + str(error))
     else:
         printerr("Failed to pack scene: " + str(result))
+
+# ============================================================
+# Fork additions: structured read/write, tilemap, and signal ops
+# ============================================================
+
+# Print a machine-parseable result line for the MCP server to extract.
+# All fork-added operations report through this instead of free-form prints.
+func output_result(result):
+    print("GODOT_MCP_RESULT:" + JSON.stringify(result))
+
+# Print a structured failure and request a non-zero exit.
+# Callers must return immediately afterwards: quit() does not halt execution.
+func fail_op(message):
+    printerr("[ERROR] " + message)
+    output_result({"success": false, "error": message})
+    quit(1)
+
+func normalize_res_path(path):
+    if path.begins_with("res://"):
+        return path
+    return "res://" + path
+
+# Resolve "root/Child/Sub" style node paths against an instantiated scene root
+func resolve_node(scene_root, node_path):
+    if node_path == null or node_path == "" or node_path == "root" or node_path == ".":
+        return scene_root
+    var p = str(node_path)
+    if p.begins_with("root/"):
+        p = p.substr(5)
+    return scene_root.get_node_or_null(p)
+
+# Load a scene file, or report a structured failure and return null
+func load_scene_checked(scene_path):
+    var full_path = normalize_res_path(scene_path)
+    if not FileAccess.file_exists(full_path):
+        fail_op("Scene file does not exist: " + full_path)
+        return null
+    var scene = load(full_path)
+    if not (scene is PackedScene):
+        fail_op("Not a valid scene: " + full_path)
+        return null
+    return scene
+
+# Pack and save a scene root back to disk. Returns true on success.
+func save_scene_root(scene_root, full_path):
+    var packed_scene = PackedScene.new()
+    var result = packed_scene.pack(scene_root)
+    if result != OK:
+        fail_op("Failed to pack scene: error " + str(result))
+        return false
+    var save_error = ResourceSaver.save(packed_scene, full_path)
+    if save_error != OK:
+        fail_op("Failed to save scene: error " + str(save_error))
+        return false
+    return true
+
+# Serialize a property value into something JSON-representable.
+# Math types (Vector2, Color, ...) become var_to_str strings; resources become their path.
+func serialize_value(value):
+    match typeof(value):
+        TYPE_NIL, TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING:
+            return value
+        TYPE_STRING_NAME, TYPE_NODE_PATH:
+            return str(value)
+        TYPE_OBJECT:
+            if value == null:
+                return null
+            if value is Resource and value.resource_path != "":
+                return value.resource_path
+            return "<" + value.get_class() + ">"
+        TYPE_DICTIONARY:
+            var d = {}
+            for k in value:
+                d[str(k)] = serialize_value(value[k])
+            return d
+        TYPE_ARRAY:
+            var a = []
+            for v in value:
+                a.append(serialize_value(v))
+            return a
+        _:
+            return var_to_str(value)
+
+# Coerce a JSON-supplied property value to the type the node's property expects.
+# Arrays of numbers become Vector2/Vector2i/Vector3/Color based on the current value's type;
+# "res://" strings are loaded as resources.
+func coerce_property_value(node, property, value):
+    if typeof(value) == TYPE_STRING and value.begins_with("res://"):
+        return load(value)
+    if typeof(value) == TYPE_ARRAY:
+        var current = node.get(property)
+        match typeof(current):
+            TYPE_VECTOR2:
+                if value.size() == 2:
+                    return Vector2(value[0], value[1])
+            TYPE_VECTOR2I:
+                if value.size() == 2:
+                    return Vector2i(int(value[0]), int(value[1]))
+            TYPE_VECTOR3:
+                if value.size() == 3:
+                    return Vector3(value[0], value[1], value[2])
+            TYPE_VECTOR3I:
+                if value.size() == 3:
+                    return Vector3i(int(value[0]), int(value[1]), int(value[2]))
+            TYPE_COLOR:
+                if value.size() >= 3:
+                    var alpha = 1.0
+                    if value.size() > 3:
+                        alpha = value[3]
+                    return Color(value[0], value[1], value[2], alpha)
+    return value
+
+# Read a scene file's node tree without instantiating it (no script side effects).
+# Uses SceneState, so properties are exactly the overrides stored in the .tscn.
+func read_scene(params):
+    var full_path = normalize_res_path(params.scene_path)
+    if not FileAccess.file_exists(full_path):
+        fail_op("Scene file does not exist: " + full_path)
+        return
+    var packed = load(full_path)
+    if not (packed is PackedScene):
+        fail_op("Not a valid scene: " + full_path)
+        return
+    var state = packed.get_state()
+    var node_map = {}
+    var root_entry = null
+    for i in range(state.get_node_count()):
+        var np = str(state.get_node_path(i))
+        var entry = {
+            "name": str(state.get_node_name(i)),
+            "type": state.get_node_type(i),
+            "path": np,
+            "properties": {},
+            "children": []
+        }
+        var inst = state.get_node_instance(i)
+        if inst != null:
+            entry["instance"] = inst.resource_path
+            if entry["type"] == "":
+                entry["type"] = "<instance>"
+        var groups = state.get_node_groups(i)
+        if groups.size() > 0:
+            var group_names = []
+            for g in groups:
+                group_names.append(str(g))
+            entry["groups"] = group_names
+        for j in range(state.get_node_property_count(i)):
+            var prop_name = str(state.get_node_property_name(i, j))
+            entry["properties"][prop_name] = serialize_value(state.get_node_property_value(i, j))
+        node_map[np] = entry
+        if np == ".":
+            root_entry = entry
+        else:
+            var parent_path = "."
+            var slash = np.rfind("/")
+            if slash != -1:
+                parent_path = np.substr(0, slash)
+            if node_map.has(parent_path):
+                node_map[parent_path]["children"].append(entry)
+    var connections = []
+    for i in range(state.get_connection_count()):
+        connections.append({
+            "from": str(state.get_connection_source(i)),
+            "signal": str(state.get_connection_signal(i)),
+            "to": str(state.get_connection_target(i)),
+            "method": str(state.get_connection_method(i))
+        })
+    output_result({
+        "success": true,
+        "scene": full_path,
+        "node_count": state.get_node_count(),
+        "root": root_entry,
+        "connections": connections
+    })
+
+# Instantiate a scene, enter the tree (so _ready runs), and dump the runtime node tree.
+# Unlike read_scene this expands instanced sub-scenes and nodes created in _ready.
+func get_runtime_scene_tree(params):
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    root.add_child(scene_root)
+    output_result({
+        "success": true,
+        "scene": normalize_res_path(params.scene_path),
+        "tree": build_runtime_tree(scene_root)
+    })
+
+func build_runtime_tree(node):
+    var entry = {"name": str(node.name), "type": node.get_class(), "children": []}
+    var script = node.get_script()
+    if script != null and script.resource_path != "":
+        entry["script"] = script.resource_path
+    for child in node.get_children():
+        entry["children"].append(build_runtime_tree(child))
+    return entry
+
+# Add multiple nodes to a scene in one load + pack + save cycle.
+# Nodes are added in order, so later entries can be parented to earlier ones.
+func batch_add_nodes(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var added = []
+    var errors = []
+    for node_def in params.nodes:
+        var node_type = node_def.get("node_type", "")
+        var node_name = node_def.get("node_name", "")
+        if node_type == "" or node_name == "":
+            errors.append("Node definition missing node_type or node_name: " + JSON.stringify(node_def))
+            continue
+        var parent_path = node_def.get("parent_node_path", "root")
+        var parent = resolve_node(scene_root, parent_path)
+        if parent == null:
+            errors.append("Parent node not found for '" + node_name + "': " + str(parent_path))
+            continue
+        var new_node = instantiate_class(node_type)
+        if new_node == null:
+            errors.append("Failed to instantiate node type: " + node_type)
+            continue
+        new_node.name = node_name
+        if node_def.has("properties"):
+            for property in node_def.properties:
+                var raw_value = node_def.properties[property]
+                var value = coerce_property_value(new_node, property, raw_value)
+                if value == null and typeof(raw_value) == TYPE_STRING and raw_value.begins_with("res://"):
+                    errors.append("Failed to load resource for property '" + property + "' on node '" + node_name + "': " + raw_value)
+                    continue
+                new_node.set(property, value)
+        parent.add_child(new_node)
+        new_node.owner = scene_root
+        added.append(str(parent_path) + "/" + node_name)
+    if added.size() > 0:
+        if not save_scene_root(scene_root, full_path):
+            return
+    output_result({
+        "success": errors.size() == 0,
+        "scene": full_path,
+        "added": added,
+        "errors": errors
+    })
+
+# --- TileMap helpers (support both TileMap and the 4.3+ TileMapLayer) ---
+# Class checks and method calls are string/duck typed so this file parses on
+# Godot versions where one of the classes is missing.
+
+func get_tilemap_checked(scene_root, node_path):
+    var node = resolve_node(scene_root, node_path)
+    if node == null:
+        fail_op("Node not found: " + str(node_path))
+        return null
+    if not (node.is_class("TileMap") or node.is_class("TileMapLayer")):
+        fail_op("Node is not a TileMap or TileMapLayer: " + node.get_class())
+        return null
+    return node
+
+func check_tilemap_layer(node, layer):
+    if node.is_class("TileMap") and (layer < 0 or layer >= node.get_layers_count()):
+        fail_op("Layer " + str(layer) + " out of range: TileMap has " + str(node.get_layers_count()) + " layer(s)")
+        return false
+    return true
+
+func tilemap_get_cell_data(node, layer, coords):
+    if node.is_class("TileMapLayer"):
+        var atlas = node.get_cell_atlas_coords(coords)
+        return {
+            "source": node.get_cell_source_id(coords),
+            "atlas": [atlas.x, atlas.y],
+            "alt": node.get_cell_alternative_tile(coords)
+        }
+    var atlas = node.get_cell_atlas_coords(layer, coords)
+    return {
+        "source": node.get_cell_source_id(layer, coords),
+        "atlas": [atlas.x, atlas.y],
+        "alt": node.get_cell_alternative_tile(layer, coords)
+    }
+
+func tilemap_set_cell_data(node, layer, coords, source, atlas, alt):
+    if node.is_class("TileMapLayer"):
+        if source == -1:
+            node.erase_cell(coords)
+        else:
+            node.set_cell(coords, source, atlas, alt)
+    else:
+        if source == -1:
+            node.erase_cell(layer, coords)
+        else:
+            node.set_cell(layer, coords, source, atlas, alt)
+
+const TILEMAP_MAX_CELLS = 16384
+
+func rect_from_region(region):
+    return Rect2i(int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+
+# Read non-empty cells in a region (or the whole used rect if no region given)
+func tilemap_read(params):
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = get_tilemap_checked(scene_root, params.node_path)
+    if node == null:
+        return
+    var layer = int(params.get("layer", 0))
+    if not check_tilemap_layer(node, layer):
+        return
+    var rect
+    if params.has("region"):
+        rect = rect_from_region(params.region)
+    else:
+        rect = node.get_used_rect()
+    var cell_count = rect.size.x * rect.size.y
+    if cell_count > TILEMAP_MAX_CELLS:
+        fail_op("Region covers " + str(cell_count) + " cells (max " + str(TILEMAP_MAX_CELLS) + "). Pass a smaller region parameter.")
+        return
+    var cells = []
+    for y in range(rect.position.y, rect.position.y + rect.size.y):
+        for x in range(rect.position.x, rect.position.x + rect.size.x):
+            var cell = tilemap_get_cell_data(node, layer, Vector2i(x, y))
+            if cell.source != -1:
+                cells.append({"x": x, "y": y, "source": cell.source, "atlas": cell.atlas, "alt": cell.alt})
+    var used = node.get_used_rect()
+    output_result({
+        "success": true,
+        "scene": normalize_res_path(params.scene_path),
+        "node": str(params.node_path),
+        "node_class": node.get_class(),
+        "layer": layer,
+        "region": [rect.position.x, rect.position.y, rect.size.x, rect.size.y],
+        "used_rect": [used.position.x, used.position.y, used.size.x, used.size.y],
+        "cell_count": cells.size(),
+        "cells": cells
+    })
+
+# Set (or erase, with source -1) a list of cells, then save the scene
+func tilemap_set_cells(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = get_tilemap_checked(scene_root, params.node_path)
+    if node == null:
+        return
+    var layer = int(params.get("layer", 0))
+    if not check_tilemap_layer(node, layer):
+        return
+    var count = 0
+    for cell in params.cells:
+        var coords = Vector2i(int(cell.x), int(cell.y))
+        var source = int(cell.get("source", -1))
+        var atlas = Vector2i(0, 0)
+        if cell.has("atlas"):
+            atlas = Vector2i(int(cell.atlas[0]), int(cell.atlas[1]))
+        var alt = int(cell.get("alt", 0))
+        tilemap_set_cell_data(node, layer, coords, source, atlas, alt)
+        count += 1
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({"success": true, "scene": full_path, "cells_set": count})
+
+# Fill a rectangular region with one tile (or erase it with source -1), then save
+func tilemap_fill_rect(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = get_tilemap_checked(scene_root, params.node_path)
+    if node == null:
+        return
+    var layer = int(params.get("layer", 0))
+    if not check_tilemap_layer(node, layer):
+        return
+    var rect = rect_from_region(params.region)
+    var cell_count = rect.size.x * rect.size.y
+    if cell_count > TILEMAP_MAX_CELLS:
+        fail_op("Region covers " + str(cell_count) + " cells (max " + str(TILEMAP_MAX_CELLS) + "). Fill in smaller batches.")
+        return
+    var source = int(params.get("source", -1))
+    var atlas = Vector2i(0, 0)
+    if params.has("atlas"):
+        atlas = Vector2i(int(params.atlas[0]), int(params.atlas[1]))
+    var alt = int(params.get("alt", 0))
+    for y in range(rect.position.y, rect.position.y + rect.size.y):
+        for x in range(rect.position.x, rect.position.x + rect.size.x):
+            tilemap_set_cell_data(node, layer, Vector2i(x, y), source, atlas, alt)
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": true,
+        "scene": full_path,
+        "region": [rect.position.x, rect.position.y, rect.size.x, rect.size.y],
+        "cells_set": cell_count
+    })
+
+# Copy a region as a reusable template: cells with coordinates relative to the region origin
+func tilemap_copy(params):
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = get_tilemap_checked(scene_root, params.node_path)
+    if node == null:
+        return
+    var layer = int(params.get("layer", 0))
+    if not check_tilemap_layer(node, layer):
+        return
+    var rect = rect_from_region(params.region)
+    var cell_count = rect.size.x * rect.size.y
+    if cell_count > TILEMAP_MAX_CELLS:
+        fail_op("Region covers " + str(cell_count) + " cells (max " + str(TILEMAP_MAX_CELLS) + "). Copy a smaller region.")
+        return
+    var cells = []
+    for y in range(rect.size.y):
+        for x in range(rect.size.x):
+            var cell = tilemap_get_cell_data(node, layer, rect.position + Vector2i(x, y))
+            if cell.source != -1:
+                cells.append({"x": x, "y": y, "source": cell.source, "atlas": cell.atlas, "alt": cell.alt})
+    output_result({
+        "success": true,
+        "scene": normalize_res_path(params.scene_path),
+        "node": str(params.node_path),
+        "template": {"width": rect.size.x, "height": rect.size.y, "cells": cells}
+    })
+
+# Paste a template (from tilemap_copy) at a target position, then save.
+# Only cells present in the template are written; pass clear=true to erase the
+# full template rectangle first for a clean stamp.
+func tilemap_paste(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = get_tilemap_checked(scene_root, params.node_path)
+    if node == null:
+        return
+    var layer = int(params.get("layer", 0))
+    if not check_tilemap_layer(node, layer):
+        return
+    var template = params.get("template", params)
+    if not template.has("cells"):
+        fail_op("Missing template.cells: pass the template object returned by tilemap_copy")
+        return
+    var pos = Vector2i(int(params.position[0]), int(params.position[1]))
+    if params.get("clear", false) and template.has("width") and template.has("height"):
+        for y in range(int(template.height)):
+            for x in range(int(template.width)):
+                tilemap_set_cell_data(node, layer, pos + Vector2i(x, y), -1, Vector2i(0, 0), 0)
+    var count = 0
+    for cell in template.cells:
+        var coords = pos + Vector2i(int(cell.x), int(cell.y))
+        var atlas = Vector2i(0, 0)
+        if cell.has("atlas"):
+            atlas = Vector2i(int(cell.atlas[0]), int(cell.atlas[1]))
+        tilemap_set_cell_data(node, layer, coords, int(cell.get("source", -1)), atlas, int(cell.get("alt", 0)))
+        count += 1
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": true,
+        "scene": full_path,
+        "position": [pos.x, pos.y],
+        "cells_pasted": count
+    })
+
+# --- Signal operations ---
+
+# List all signals on a node, with argument names/types and current connections
+func signal_list(params):
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = resolve_node(scene_root, params.node_path)
+    if node == null:
+        fail_op("Node not found: " + str(params.node_path))
+        return
+    var signals = []
+    for sig in node.get_signal_list():
+        var sig_args = []
+        for a in sig.args:
+            sig_args.append({"name": str(a.name), "type": type_string(a.type)})
+        var connections = []
+        for conn in node.get_signal_connection_list(sig.name):
+            var callable = conn["callable"]
+            var target = callable.get_object()
+            var target_desc = str(target)
+            if target is Node and (target == scene_root or scene_root.is_ancestor_of(target)):
+                target_desc = str(scene_root.get_path_to(target))
+            connections.append({"target": target_desc, "method": str(callable.get_method())})
+        signals.append({"name": str(sig.name), "args": sig_args, "connections": connections})
+    output_result({
+        "success": true,
+        "scene": normalize_res_path(params.scene_path),
+        "node": str(params.node_path),
+        "node_class": node.get_class(),
+        "signals": signals
+    })
+
+# Connect a signal between two nodes and persist the connection into the scene file
+func signal_connect(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var source = resolve_node(scene_root, params.source_node_path)
+    if source == null:
+        fail_op("Source node not found: " + str(params.source_node_path))
+        return
+    var target = resolve_node(scene_root, params.target_node_path)
+    if target == null:
+        fail_op("Target node not found: " + str(params.target_node_path))
+        return
+    var signal_name = str(params.signal_name)
+    if not source.has_signal(signal_name):
+        fail_op("Node " + str(params.source_node_path) + " has no signal '" + signal_name + "'. Use signal_list to see available signals.")
+        return
+    var method = str(params.target_method)
+    var callable = Callable(target, method)
+    if source.is_connected(signal_name, callable):
+        fail_op("Signal '" + signal_name + "' is already connected to " + str(params.target_node_path) + "." + method)
+        return
+    var err = source.connect(signal_name, callable, CONNECT_PERSIST)
+    if err != OK:
+        fail_op("Failed to connect signal: error " + str(err))
+        return
+    if not save_scene_root(scene_root, full_path):
+        return
+    var result = {
+        "success": true,
+        "scene": full_path,
+        "connected": {
+            "from": str(params.source_node_path),
+            "signal": signal_name,
+            "to": str(params.target_node_path),
+            "method": method
+        }
+    }
+    if not target.has_method(method):
+        result["warning"] = "Target node has no method '" + method + "' yet. The connection is saved, but emitting will error until the method is defined."
+    output_result(result)
+
+# Disconnect a persisted signal connection and save the scene
+func signal_disconnect(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var source = resolve_node(scene_root, params.source_node_path)
+    if source == null:
+        fail_op("Source node not found: " + str(params.source_node_path))
+        return
+    var target = resolve_node(scene_root, params.target_node_path)
+    if target == null:
+        fail_op("Target node not found: " + str(params.target_node_path))
+        return
+    var signal_name = str(params.signal_name)
+    var method = str(params.target_method)
+    var callable = Callable(target, method)
+    if not source.has_signal(signal_name) or not source.is_connected(signal_name, callable):
+        fail_op("No connection found: " + str(params.source_node_path) + "." + signal_name + " -> " + str(params.target_node_path) + "." + method)
+        return
+    source.disconnect(signal_name, callable)
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": true,
+        "scene": full_path,
+        "disconnected": {
+            "from": str(params.source_node_path),
+            "signal": signal_name,
+            "to": str(params.target_node_path),
+            "method": method
+        }
+    })
+
+# Instantiate a scene inside the running tree (so _ready fires and connections are live),
+# emit a signal on a node, and report how many listeners it had. Handler output/errors
+# appear in the captured process output.
+func signal_emit(params):
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    root.add_child(scene_root)
+    var node = resolve_node(scene_root, params.node_path)
+    if node == null:
+        fail_op("Node not found: " + str(params.node_path))
+        return
+    var signal_name = str(params.signal_name)
+    if not node.has_signal(signal_name):
+        fail_op("Node " + str(params.node_path) + " has no signal '" + signal_name + "'. Use signal_list to see available signals.")
+        return
+    var listener_count = node.get_signal_connection_list(signal_name).size()
+    var args = []
+    if params.has("args"):
+        for a in params.args:
+            # JSON numbers arrive as floats; whole numbers are emitted as ints
+            # since GDScript auto-converts int->float but not float->int
+            if typeof(a) == TYPE_FLOAT and a == floor(a):
+                args.append(int(a))
+            else:
+                args.append(a)
+    var emit_args = [signal_name]
+    emit_args.append_array(args)
+    node.callv("emit_signal", emit_args)
+    output_result({
+        "success": true,
+        "scene": normalize_res_path(params.scene_path),
+        "node": str(params.node_path),
+        "signal": signal_name,
+        "args": args,
+        "listeners": listener_count
+    })

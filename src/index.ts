@@ -9,7 +9,7 @@
 
 import { fileURLToPath } from 'url';
 import { join, dirname, basename, normalize } from 'path';
-import { existsSync, readdirSync, mkdirSync } from 'fs';
+import { existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
 
@@ -427,25 +427,33 @@ class GodotServer {
     }
     
     const result: OperationParams = {};
-    
+
     for (const key in params) {
       if (Object.prototype.hasOwnProperty.call(params, key)) {
         let normalizedKey = key;
-        
-        // If the key is in snake_case, convert it to camelCase using our mapping
-        if (key.includes('_') && this.parameterMappings[key]) {
-          normalizedKey = this.parameterMappings[key];
+
+        // If the key is in snake_case, convert it to camelCase using our mapping,
+        // falling back to a generic snake_case -> camelCase conversion
+        if (key.includes('_')) {
+          normalizedKey = this.parameterMappings[key] ||
+            key.replace(/_([a-z0-9])/g, (_match, char) => char.toUpperCase());
         }
-        
-        // Handle nested objects recursively
-        if (typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
+
+        // Handle nested objects and arrays of objects recursively
+        if (Array.isArray(params[key])) {
+          result[normalizedKey] = params[key].map((item: any) =>
+            typeof item === 'object' && item !== null && !Array.isArray(item)
+              ? this.normalizeParameters(item as OperationParams)
+              : item
+          );
+        } else if (typeof params[key] === 'object' && params[key] !== null) {
           result[normalizedKey] = this.normalizeParameters(params[key] as OperationParams);
         } else {
           result[normalizedKey] = params[key];
         }
       }
     }
-    
+
     return result;
   }
 
@@ -456,21 +464,27 @@ class GodotServer {
    */
   private convertCamelToSnakeCase(params: OperationParams): OperationParams {
     const result: OperationParams = {};
-    
+
     for (const key in params) {
       if (Object.prototype.hasOwnProperty.call(params, key)) {
         // Convert camelCase to snake_case
         const snakeKey = this.reverseParameterMappings[key] || key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
-        
-        // Handle nested objects recursively
-        if (typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
+
+        // Handle nested objects and arrays of objects recursively
+        if (Array.isArray(params[key])) {
+          result[snakeKey] = params[key].map((item: any) =>
+            typeof item === 'object' && item !== null && !Array.isArray(item)
+              ? this.convertCamelToSnakeCase(item as OperationParams)
+              : item
+          );
+        } else if (typeof params[key] === 'object' && params[key] !== null) {
           result[snakeKey] = this.convertCamelToSnakeCase(params[key] as OperationParams);
         } else {
           result[snakeKey] = params[key];
         }
       }
     }
-    
+
     return result;
   }
 
@@ -525,7 +539,10 @@ class GodotServer {
 
       this.logDebug(`Executing: ${this.godotPath} ${args.join(' ')}`);
 
-      const { stdout, stderr } = await execFileAsync(this.godotPath!, args);
+      const { stdout, stderr } = await execFileAsync(this.godotPath!, args, {
+        timeout: 60000, // A stuck operation should not hang the MCP server indefinitely
+        maxBuffer: 16 * 1024 * 1024, // Tilemap reads and scene dumps can exceed the 1MB default
+      });
 
       return { stdout: stdout ?? '', stderr: stderr ?? '' };
     } catch (error: unknown) {
@@ -923,6 +940,461 @@ class GodotServer {
             required: ['projectPath'],
           },
         },
+        {
+          name: 'read_scene',
+          description: 'Read a scene file structure: the full node tree with types, properties set in the scene, groups, instanced sub-scenes, and signal connections. Parses the .tscn without running any scripts.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project, e.g. "scenes/main.tscn")',
+              },
+            },
+            required: ['projectPath', 'scenePath'],
+          },
+        },
+        {
+          name: 'read_script',
+          description: 'Read a GDScript file: full content plus metadata (class_name, extends, signals, functions, exported vars)',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scriptPath: {
+                type: 'string',
+                description: 'Path to the .gd file (relative to project or res://)',
+              },
+            },
+            required: ['projectPath', 'scriptPath'],
+          },
+        },
+        {
+          name: 'write_script',
+          description: 'Create a GDScript file, creating directories as needed. Overwriting an existing file requires confirmOverwrite: true.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scriptPath: {
+                type: 'string',
+                description: 'Path for the .gd file (relative to project or res://)',
+              },
+              content: {
+                type: 'string',
+                description: 'Full source of the script',
+              },
+              confirmOverwrite: {
+                type: 'boolean',
+                description: 'Must be true to overwrite an existing file',
+              },
+            },
+            required: ['projectPath', 'scriptPath', 'content'],
+          },
+        },
+        {
+          name: 'edit_script',
+          description: 'Replace a 1-based inclusive line range in an existing GDScript file. Returns a unified diff of the change. Pass lineEnd = lineStart - 1 to insert before lineStart; pass an empty newText to delete the range.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scriptPath: {
+                type: 'string',
+                description: 'Path to the .gd file (relative to project or res://)',
+              },
+              lineStart: {
+                type: 'number',
+                description: 'First line of the range to replace (1-based, inclusive)',
+              },
+              lineEnd: {
+                type: 'number',
+                description: 'Last line of the range to replace (1-based, inclusive). Use lineStart - 1 for pure insertion.',
+              },
+              newText: {
+                type: 'string',
+                description: 'Replacement text (may span multiple lines). Empty string deletes the range.',
+              },
+            },
+            required: ['projectPath', 'scriptPath', 'lineStart', 'lineEnd', 'newText'],
+          },
+        },
+        {
+          name: 'run_and_verify',
+          description: 'Run the project (or one scene) headless, capture output until exit or timeout, and return classified errors/warnings/prints instead of a raw log. Timing out is normal for games with no quit condition. Optionally returns the runtime scene tree.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scene: {
+                type: 'string',
+                description: 'Optional: specific scene to run instead of the main scene',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'How long to let the project run before killing it (default 15000, max 300000)',
+              },
+              quitAfterFrames: {
+                type: 'number',
+                description: 'Optional: quit automatically after this many frames (passed to Godot as --quit-after)',
+              },
+              includeSceneTree: {
+                type: 'boolean',
+                description: 'Also return the runtime node tree of the scene (instanced sub-scenes expanded, _ready executed)',
+              },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'validate_project',
+          description: 'Statically scan the project for broken references: missing ext_resource paths in scenes/resources, broken preload()/load() literals in scripts, dead res:// references in project.godot, and orphaned .import files.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'tilemap_read',
+          description: 'Read non-empty cells from a TileMap or TileMapLayer node. Returns {x, y, source, atlas, alt} per cell. Defaults to the used rect; pass region to narrow (max 16384 cells per call).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the TileMap or TileMapLayer node (e.g. "root/Ground")',
+              },
+              layer: {
+                type: 'number',
+                description: 'TileMap layer index (ignored for TileMapLayer nodes, default 0)',
+              },
+              region: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '[x, y, width, height] in cell coordinates',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath'],
+          },
+        },
+        {
+          name: 'tilemap_set_cells',
+          description: 'Set or erase tiles on a TileMap/TileMapLayer node and save the scene. Each cell: {x, y, source, atlas: [ax, ay], alt}. Use source: -1 to erase a cell.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the TileMap or TileMapLayer node',
+              },
+              layer: {
+                type: 'number',
+                description: 'TileMap layer index (ignored for TileMapLayer nodes, default 0)',
+              },
+              cells: {
+                type: 'array',
+                items: { type: 'object' },
+                description: 'Cells to set: [{x, y, source, atlas: [ax, ay], alt}, ...]. source is the TileSet source id; atlas defaults to [0, 0]; alt defaults to 0.',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'cells'],
+          },
+        },
+        {
+          name: 'tilemap_fill_rect',
+          description: 'Fill a rectangular region with one tile and save the scene. Use source: -1 to erase the region. Max 16384 cells per call.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the TileMap or TileMapLayer node',
+              },
+              layer: {
+                type: 'number',
+                description: 'TileMap layer index (ignored for TileMapLayer nodes, default 0)',
+              },
+              region: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '[x, y, width, height] in cell coordinates',
+              },
+              source: {
+                type: 'number',
+                description: 'TileSet source id to fill with (-1 erases the region)',
+              },
+              atlas: {
+                type: 'array',
+                items: { type: 'number' },
+                description: 'Atlas coordinates of the tile as [ax, ay] (default [0, 0])',
+              },
+              alt: {
+                type: 'number',
+                description: 'Alternative tile id (default 0)',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'region', 'source'],
+          },
+        },
+        {
+          name: 'tilemap_copy',
+          description: 'Copy a tile region as a reusable template (cell coordinates relative to the region origin). Pass the returned template to tilemap_paste, which may target a different scene or node.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the TileMap or TileMapLayer node',
+              },
+              layer: {
+                type: 'number',
+                description: 'TileMap layer index (ignored for TileMapLayer nodes, default 0)',
+              },
+              region: {
+                type: 'array',
+                items: { type: 'number' },
+                description: '[x, y, width, height] in cell coordinates',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'region'],
+          },
+        },
+        {
+          name: 'tilemap_paste',
+          description: 'Paste a template from tilemap_copy at a position and save the scene. Only cells present in the template are written; pass clear: true to erase the full template rectangle first.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the TileMap or TileMapLayer node',
+              },
+              layer: {
+                type: 'number',
+                description: 'TileMap layer index (ignored for TileMapLayer nodes, default 0)',
+              },
+              template: {
+                type: 'object',
+                description: 'Template object returned by tilemap_copy: {width, height, cells}',
+              },
+              position: {
+                type: 'array',
+                items: { type: 'number' },
+                description: 'Target cell coordinates [x, y] for the template origin',
+              },
+              clear: {
+                type: 'boolean',
+                description: 'Erase the full width x height rectangle before pasting (default false)',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'template', 'position'],
+          },
+        },
+        {
+          name: 'batch_add_nodes',
+          description: 'Add multiple nodes to a scene in one load+save. Nodes are added in order, so later entries can be parented to earlier ones. Property values: numbers/strings/bools; "res://" strings load resources; [x, y] arrays become Vector2/Vector2i/Vector3/Color where the property expects one.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodes: {
+                type: 'array',
+                items: { type: 'object' },
+                description: 'Nodes to add: [{nodeType, nodeName, parentNodePath (default "root"), properties (optional)}, ...]',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodes'],
+          },
+        },
+        {
+          name: 'signal_list',
+          description: 'List all signals available on a node (built-in and script-defined), with argument names/types and existing connections',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the node (e.g. "root/Player")',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath'],
+          },
+        },
+        {
+          name: 'signal_connect',
+          description: 'Connect a signal from one node to a method on another node and persist the connection in the scene file',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              sourceNodePath: {
+                type: 'string',
+                description: 'Node that emits the signal (e.g. "root/Player")',
+              },
+              signalName: {
+                type: 'string',
+                description: 'Name of the signal on the source node',
+              },
+              targetNodePath: {
+                type: 'string',
+                description: 'Node whose method will be called',
+              },
+              targetMethod: {
+                type: 'string',
+                description: 'Method name to call on the target node',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'sourceNodePath', 'signalName', 'targetNodePath', 'targetMethod'],
+          },
+        },
+        {
+          name: 'signal_disconnect',
+          description: 'Remove a persisted signal connection from a scene',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              sourceNodePath: {
+                type: 'string',
+                description: 'Node that emits the signal',
+              },
+              signalName: {
+                type: 'string',
+                description: 'Name of the signal on the source node',
+              },
+              targetNodePath: {
+                type: 'string',
+                description: 'Node whose method is connected',
+              },
+              targetMethod: {
+                type: 'string',
+                description: 'Connected method name on the target node',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'sourceNodePath', 'signalName', 'targetNodePath', 'targetMethod'],
+          },
+        },
+        {
+          name: 'signal_emit',
+          description: 'Instantiate a scene (running _ready, with persisted connections live) and emit a signal on a node for testing. Handler prints and errors are captured in the returned output. Args support numbers, strings, and booleans.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the node that owns the signal',
+              },
+              signalName: {
+                type: 'string',
+                description: 'Name of the signal to emit',
+              },
+              args: {
+                type: 'array',
+                description: 'Signal arguments (numbers, strings, booleans)',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'signalName'],
+          },
+        },
       ],
     }));
 
@@ -958,6 +1430,38 @@ class GodotServer {
           return await this.handleGetUid(request.params.arguments);
         case 'update_project_uids':
           return await this.handleUpdateProjectUids(request.params.arguments);
+        case 'read_scene':
+          return await this.handleReadScene(request.params.arguments);
+        case 'read_script':
+          return await this.handleReadScript(request.params.arguments);
+        case 'write_script':
+          return await this.handleWriteScript(request.params.arguments);
+        case 'edit_script':
+          return await this.handleEditScript(request.params.arguments);
+        case 'run_and_verify':
+          return await this.handleRunAndVerify(request.params.arguments);
+        case 'validate_project':
+          return await this.handleValidateProject(request.params.arguments);
+        case 'tilemap_read':
+          return await this.handleTilemapRead(request.params.arguments);
+        case 'tilemap_set_cells':
+          return await this.handleTilemapSetCells(request.params.arguments);
+        case 'tilemap_fill_rect':
+          return await this.handleTilemapFillRect(request.params.arguments);
+        case 'tilemap_copy':
+          return await this.handleTilemapCopy(request.params.arguments);
+        case 'tilemap_paste':
+          return await this.handleTilemapPaste(request.params.arguments);
+        case 'batch_add_nodes':
+          return await this.handleBatchAddNodes(request.params.arguments);
+        case 'signal_list':
+          return await this.handleSignalList(request.params.arguments);
+        case 'signal_connect':
+          return await this.handleSignalConnect(request.params.arguments);
+        case 'signal_disconnect':
+          return await this.handleSignalDisconnect(request.params.arguments);
+        case 'signal_emit':
+          return await this.handleSignalEmit(request.params.arguments);
         default:
           throw new McpError(
             ErrorCode.MethodNotFound,
@@ -2164,6 +2668,1060 @@ class GodotServer {
           'Check if the GODOT_PATH environment variable is set correctly',
           'Verify the project path is accessible',
         ]
+      );
+    }
+  }
+
+  // ============================================================
+  // Fork additions: shared helpers for the read/write/verify tools
+  // ============================================================
+
+  /**
+   * Create a success response whose text content is a JSON object
+   */
+  private createJsonResponse(data: any): any {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(data, null, 2),
+        },
+      ],
+    };
+  }
+
+  /**
+   * Extract the structured GODOT_MCP_RESULT line printed by godot_operations.gd
+   */
+  private parseOperationResult(stdout: string): any | null {
+    for (const line of stdout.split('\n')) {
+      if (line.startsWith('GODOT_MCP_RESULT:')) {
+        try {
+          return JSON.parse(line.slice('GODOT_MCP_RESULT:'.length));
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Execute a Godot operation that reports through GODOT_MCP_RESULT and
+   * convert its output into an MCP response
+   */
+  private async runStructuredOperation(
+    operation: string,
+    params: OperationParams,
+    projectPath: string,
+    possibleSolutions: string[] = []
+  ): Promise<any> {
+    try {
+      const { stdout, stderr } = await this.executeOperation(operation, params, projectPath);
+      const result = this.parseOperationResult(stdout);
+      if (!result) {
+        return this.createErrorResponse(
+          `Operation ${operation} returned no result.\nstdout: ${stdout}\nstderr: ${stderr}`,
+          possibleSolutions
+        );
+      }
+      if (result.success === false) {
+        const message = result.error
+          || (Array.isArray(result.errors) ? result.errors.join('; ') : 'Unknown error');
+        return this.createErrorResponse(`${operation} failed: ${message}`, possibleSolutions);
+      }
+      return this.createJsonResponse(result);
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to execute ${operation}: ${error?.message || 'Unknown error'}`,
+        [
+          'Ensure Godot is installed correctly',
+          'Check if the GODOT_PATH environment variable is set correctly',
+        ]
+      );
+    }
+  }
+
+  /**
+   * Validate common preconditions for project-scoped tools: the listed
+   * parameters are present and traversal-safe, and projectPath contains a
+   * project.godot file. Returns an error response, or null if all checks pass.
+   */
+  private validateProjectArgs(args: any, requiredKeys: string[]): any | null {
+    for (const key of requiredKeys) {
+      if (args[key] === undefined || args[key] === null || args[key] === '') {
+        return this.createErrorResponse(
+          `Missing required parameter: ${key}`,
+          [`Provide ${requiredKeys.join(', ')}`]
+        );
+      }
+      if (typeof args[key] === 'string' && !this.validatePath(args[key])) {
+        return this.createErrorResponse(
+          `Invalid path in parameter: ${key}`,
+          ['Provide valid paths without ".." or other potentially unsafe characters']
+        );
+      }
+    }
+    const projectFile = join(args.projectPath, 'project.godot');
+    if (!existsSync(projectFile)) {
+      return this.createErrorResponse(
+        `Not a valid Godot project: ${args.projectPath}`,
+        [
+          'Ensure the path points to a directory containing a project.godot file',
+          'Use list_projects to find valid Godot projects',
+        ]
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a project-relative or res:// path to absolute and res:// forms
+   */
+  private resolveProjectFile(projectPath: string, filePath: string): { abs: string; res: string } {
+    const rel = filePath.startsWith('res://') ? filePath.slice('res://'.length) : filePath;
+    return { abs: join(projectPath, rel), res: `res://${rel}` };
+  }
+
+  /**
+   * Validate a [x, y, width, height] region parameter
+   */
+  private validateRegion(region: any, required: boolean): any | null {
+    if (region === undefined || region === null) {
+      return required
+        ? this.createErrorResponse('Missing required parameter: region', ['Pass region as [x, y, width, height] in cell coordinates'])
+        : null;
+    }
+    if (
+      !Array.isArray(region) ||
+      region.length !== 4 ||
+      region.some((v: any) => !Number.isFinite(Number(v))) ||
+      Number(region[2]) < 1 ||
+      Number(region[3]) < 1
+    ) {
+      return this.createErrorResponse(
+        'Invalid region: expected [x, y, width, height] with positive width and height'
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Extract lightweight metadata from GDScript source
+   */
+  private extractScriptMetadata(content: string): any {
+    const classNameMatch = content.match(/^class_name\s+([A-Za-z_][A-Za-z0-9_]*)/m);
+    const extendsMatch = content.match(/^extends\s+([^\s#]+)/m);
+    const collect = (regex: RegExp): string[] => {
+      const names: string[] = [];
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(content)) !== null) {
+        names.push(match[1]);
+      }
+      return names;
+    };
+    return {
+      className: classNameMatch ? classNameMatch[1] : null,
+      extends: extendsMatch ? extendsMatch[1] : null,
+      signals: collect(/^signal\s+([A-Za-z_][A-Za-z0-9_]*)/gm),
+      functions: collect(/^(?:static\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm),
+      exportedVars: collect(/^@export[^\n]*?\bvar\s+([A-Za-z_][A-Za-z0-9_]*)/gm),
+    };
+  }
+
+  /**
+   * Classify raw Godot output into errors, warnings, and prints.
+   * "at: ..." continuation lines are attached to the preceding error/warning.
+   */
+  private classifyGodotOutput(stdout: string, stderr: string): {
+    errors: Array<{ message: string; location?: string }>;
+    warnings: Array<{ message: string; location?: string }>;
+    prints: string[];
+  } {
+    const errors: Array<{ message: string; location?: string }> = [];
+    const warnings: Array<{ message: string; location?: string }> = [];
+    const prints: string[] = [];
+    let last: { message: string; location?: string } | null = null;
+
+    for (const raw of [...stdout.split('\n'), ...stderr.split('\n')]) {
+      const line = raw.replace(/\r$/, '');
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (/^at:\s/.test(trimmed) && last) {
+        last.location = trimmed.replace(/^at:\s*/, '');
+        last = null;
+        continue;
+      }
+      if (/^(SCRIPT ERROR:|ERROR:|USER ERROR:)/.test(trimmed)) {
+        last = { message: trimmed };
+        errors.push(last);
+        continue;
+      }
+      if (/^(WARNING:|USER WARNING:)/.test(trimmed)) {
+        last = { message: trimmed };
+        warnings.push(last);
+        continue;
+      }
+      prints.push(line);
+    }
+
+    return { errors, warnings, prints };
+  }
+
+  /**
+   * Recursively collect project files as res://-relative paths (forward slashes).
+   * Hidden directories (.godot, .git, ...) are skipped.
+   */
+  private walkProjectFiles(dir: string, base: string, out: string[]): void {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      const rel = base ? `${base}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        this.walkProjectFiles(full, rel, out);
+      } else if (entry.isFile()) {
+        out.push(rel);
+      }
+    }
+  }
+
+  // ============================================================
+  // Fork additions: Phase 1 - read/write loop
+  // ============================================================
+
+  /**
+   * Handle the read_scene tool
+   */
+  private async handleReadScene(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scenePath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    const scene = this.resolveProjectFile(args.projectPath, args.scenePath);
+    if (!existsSync(scene.abs)) {
+      return this.createErrorResponse(
+        `Scene file does not exist: ${args.scenePath}`,
+        [
+          'Ensure the scene path is correct',
+          'Use create_scene to create a new scene first',
+        ]
+      );
+    }
+
+    return await this.runStructuredOperation(
+      'read_scene',
+      { scenePath: args.scenePath },
+      args.projectPath,
+      ['Ensure the scene file is a valid .tscn that loads in the editor']
+    );
+  }
+
+  /**
+   * Handle the read_script tool
+   */
+  private async handleReadScript(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scriptPath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    const script = this.resolveProjectFile(args.projectPath, args.scriptPath);
+    if (!existsSync(script.abs)) {
+      return this.createErrorResponse(
+        `Script file does not exist: ${args.scriptPath}`,
+        [
+          'Ensure the script path is correct',
+          'Use write_script to create a new script',
+        ]
+      );
+    }
+
+    try {
+      const content = readFileSync(script.abs, 'utf8');
+      return this.createJsonResponse({
+        path: script.res,
+        lines: content.split('\n').length,
+        metadata: this.extractScriptMetadata(content),
+        content,
+      });
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to read script: ${error?.message || 'Unknown error'}`,
+        ['Check if you have permission to read the file']
+      );
+    }
+  }
+
+  /**
+   * Handle the write_script tool
+   */
+  private async handleWriteScript(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scriptPath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    if (typeof args.content !== 'string') {
+      return this.createErrorResponse(
+        'Missing required parameter: content',
+        ['Provide the full script source as a string']
+      );
+    }
+
+    const script = this.resolveProjectFile(args.projectPath, args.scriptPath);
+    const exists = existsSync(script.abs);
+    if (exists && args.confirmOverwrite !== true) {
+      let existingLines = 0;
+      try {
+        existingLines = readFileSync(script.abs, 'utf8').split('\n').length;
+      } catch {
+        // Size is informational only; the refusal below stands either way
+      }
+      return this.createErrorResponse(
+        `Script already exists: ${script.res} (${existingLines} lines). Overwriting requires confirmation.`,
+        [
+          'Pass confirmOverwrite: true to replace the existing file',
+          'Use read_script first to inspect the current content',
+          'Use edit_script for targeted changes instead of a full overwrite',
+        ]
+      );
+    }
+
+    try {
+      mkdirSync(dirname(script.abs), { recursive: true });
+      writeFileSync(script.abs, args.content, 'utf8');
+      return this.createJsonResponse({
+        path: script.res,
+        action: exists ? 'overwritten' : 'created',
+        lines: args.content.split('\n').length,
+      });
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to write script: ${error?.message || 'Unknown error'}`,
+        ['Check if you have write permission to the project directory']
+      );
+    }
+  }
+
+  /**
+   * Handle the edit_script tool
+   */
+  private async handleEditScript(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scriptPath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    const lineStart = Number(args.lineStart);
+    const lineEnd = Number(args.lineEnd);
+    if (!Number.isInteger(lineStart) || !Number.isInteger(lineEnd)) {
+      return this.createErrorResponse(
+        'lineStart and lineEnd must be integers (1-based, inclusive)',
+        ['For pure insertion before lineStart, pass lineEnd = lineStart - 1']
+      );
+    }
+    if (typeof args.newText !== 'string') {
+      return this.createErrorResponse(
+        'Missing required parameter: newText',
+        ['Pass the replacement text; an empty string deletes the line range']
+      );
+    }
+
+    const script = this.resolveProjectFile(args.projectPath, args.scriptPath);
+    if (!existsSync(script.abs)) {
+      return this.createErrorResponse(
+        `Script file does not exist: ${args.scriptPath}`,
+        ['Use write_script to create new files']
+      );
+    }
+
+    try {
+      const original = readFileSync(script.abs, 'utf8');
+      const lines = original.split('\n');
+      if (lineStart < 1 || lineStart > lines.length + 1 || lineEnd < lineStart - 1 || lineEnd > lines.length) {
+        return this.createErrorResponse(
+          `Line range ${lineStart}-${lineEnd} is out of bounds (file has ${lines.length} lines)`,
+          [
+            'Use read_script to check the current line numbers',
+            'lineEnd must be >= lineStart - 1 and <= the file length',
+          ]
+        );
+      }
+
+      let newText = args.newText as string;
+      if (newText.endsWith('\n')) {
+        newText = newText.slice(0, -1);
+      }
+      const newLines = newText === '' ? [] : newText.split('\n');
+      const removed = lines.slice(lineStart - 1, lineEnd);
+
+      const contextBefore = lines.slice(Math.max(0, lineStart - 3), lineStart - 1);
+      const contextAfter = lines.slice(lineEnd, Math.min(lines.length, lineEnd + 2));
+      const diff = [
+        `@@ -${lineStart},${removed.length} +${lineStart},${newLines.length} @@`,
+        ...contextBefore.map((l) => ` ${l}`),
+        ...removed.map((l) => `-${l}`),
+        ...newLines.map((l) => `+${l}`),
+        ...contextAfter.map((l) => ` ${l}`),
+      ].join('\n');
+
+      const updated = [...lines.slice(0, lineStart - 1), ...newLines, ...lines.slice(lineEnd)];
+      writeFileSync(script.abs, updated.join('\n'), 'utf8');
+
+      return this.createJsonResponse({
+        path: script.res,
+        replacedLines: [lineStart, lineEnd],
+        previousLineCount: lines.length,
+        newLineCount: updated.length,
+        diff,
+      });
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to edit script: ${error?.message || 'Unknown error'}`,
+        ['Check if you have write permission to the file']
+      );
+    }
+  }
+
+  // ============================================================
+  // Fork additions: Phase 2 - verify loop
+  // ============================================================
+
+  /**
+   * Handle the run_and_verify tool
+   */
+  private async handleRunAndVerify(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (args.scene && !this.validatePath(args.scene)) {
+      return this.createErrorResponse(
+        'Invalid scene path',
+        ['Provide a valid path without ".." or other potentially unsafe characters']
+      );
+    }
+
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) {
+        return this.createErrorResponse(
+          'Could not find a valid Godot executable path',
+          [
+            'Ensure Godot is installed correctly',
+            'Set GODOT_PATH environment variable to specify the correct path',
+          ]
+        );
+      }
+    }
+
+    const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 15000, 1000), 300000);
+    const cmdArgs = ['--headless', '--path', args.projectPath];
+    const quitAfterFrames = Number(args.quitAfterFrames);
+    if (Number.isInteger(quitAfterFrames) && quitAfterFrames > 0) {
+      cmdArgs.push('--quit-after', String(quitAfterFrames));
+    }
+    if (args.scene) {
+      cmdArgs.push(args.scene);
+    }
+
+    this.logDebug(`run_and_verify: ${this.godotPath} ${cmdArgs.join(' ')} (timeout ${timeoutMs}ms)`);
+    const startTime = Date.now();
+    const run = await new Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; spawnError?: string }>(
+      (resolve) => {
+        const child = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGKILL');
+        }, timeoutMs);
+        child.stdout?.on('data', (data: Buffer) => {
+          stdout += data.toString();
+        });
+        child.stderr?.on('data', (data: Buffer) => {
+          stderr += data.toString();
+        });
+        child.on('error', (err: Error) => {
+          clearTimeout(timer);
+          resolve({ stdout, stderr, exitCode: null, timedOut, spawnError: err.message });
+        });
+        child.on('close', (code: number | null) => {
+          clearTimeout(timer);
+          resolve({ stdout, stderr, exitCode: code, timedOut });
+        });
+      }
+    );
+
+    if (run.spawnError) {
+      return this.createErrorResponse(
+        `Failed to run Godot: ${run.spawnError}`,
+        ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
+      );
+    }
+
+    const { errors, warnings, prints } = this.classifyGodotOutput(run.stdout, run.stderr);
+    const maxPrints = 200;
+    const result: any = {
+      exitCode: run.exitCode,
+      // Games with no quit condition always run to the timeout; that is expected, not a failure
+      timedOut: run.timedOut,
+      durationMs: Date.now() - startTime,
+      errorCount: errors.length,
+      warningCount: warnings.length,
+      errors,
+      warnings,
+      prints: prints.slice(-maxPrints),
+    };
+    if (prints.length > maxPrints) {
+      result.printsTruncated = prints.length - maxPrints;
+    }
+
+    if (args.includeSceneTree === true) {
+      let scenePath: string | null = args.scene || null;
+      if (!scenePath) {
+        try {
+          const projectConfig = readFileSync(join(args.projectPath, 'project.godot'), 'utf8');
+          const mainScene = projectConfig.match(/run\/main_scene="([^"]+)"/);
+          if (mainScene && mainScene[1].startsWith('res://')) {
+            scenePath = mainScene[1];
+          }
+        } catch {
+          // Fall through to the "no scene" error below
+        }
+      }
+      if (scenePath) {
+        try {
+          const { stdout } = await this.executeOperation('get_runtime_scene_tree', { scenePath }, args.projectPath);
+          const treeResult = this.parseOperationResult(stdout);
+          if (treeResult && treeResult.success) {
+            result.sceneTree = treeResult.tree;
+          } else {
+            result.sceneTreeError = treeResult?.error || 'Failed to capture scene tree';
+          }
+        } catch (error: any) {
+          result.sceneTreeError = error?.message || 'Failed to capture scene tree';
+        }
+      } else {
+        result.sceneTreeError = 'No scene specified and no res:// main scene found in project.godot';
+      }
+    }
+
+    return this.createJsonResponse(result);
+  }
+
+  /**
+   * Handle the validate_project tool
+   */
+  private async handleValidateProject(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    try {
+      const files: string[] = [];
+      this.walkProjectFiles(args.projectPath, '', files);
+      files.push('project.godot'); // walk skips nothing at root, but ensure it is in the set
+      const fileSet = new Set(files);
+
+      const brokenResourceRefs: Array<{ file: string; reference: string }> = [];
+      const brokenScriptLoads: Array<{ file: string; line: number; reference: string }> = [];
+      const orphanedImports: string[] = [];
+
+      const refExists = (ref: string): boolean => fileSet.has(ref.slice('res://'.length));
+
+      for (const file of files) {
+        const abs = join(args.projectPath, file);
+
+        if (file.endsWith('.import')) {
+          if (!fileSet.has(file.slice(0, -'.import'.length))) {
+            orphanedImports.push(file);
+          }
+          continue;
+        }
+
+        if (file.endsWith('.tscn') || file.endsWith('.tres')) {
+          const content = readFileSync(abs, 'utf8');
+          const refRegex = /\[ext_resource[^\]]*?\spath="(res:\/\/[^"]+)"/g;
+          let match: RegExpExecArray | null;
+          while ((match = refRegex.exec(content)) !== null) {
+            if (!refExists(match[1])) {
+              brokenResourceRefs.push({ file, reference: match[1] });
+            }
+          }
+          continue;
+        }
+
+        if (file === 'project.godot') {
+          const content = readFileSync(abs, 'utf8');
+          const refRegex = /"\*?(res:\/\/[^"]+)"/g;
+          let match: RegExpExecArray | null;
+          while ((match = refRegex.exec(content)) !== null) {
+            if (!refExists(match[1])) {
+              brokenResourceRefs.push({ file, reference: match[1] });
+            }
+          }
+          continue;
+        }
+
+        if (file.endsWith('.gd')) {
+          const contentLines = readFileSync(abs, 'utf8').split('\n');
+          for (let i = 0; i < contentLines.length; i++) {
+            const loadRegex = /\b(?:preload|load)\s*\(\s*"(res:\/\/[^"]+)"\s*\)/g;
+            let match: RegExpExecArray | null;
+            while ((match = loadRegex.exec(contentLines[i])) !== null) {
+              if (!refExists(match[1])) {
+                brokenScriptLoads.push({ file, line: i + 1, reference: match[1] });
+              }
+            }
+          }
+        }
+      }
+
+      return this.createJsonResponse({
+        projectPath: args.projectPath,
+        filesScanned: fileSet.size,
+        ok: brokenResourceRefs.length === 0 && brokenScriptLoads.length === 0 && orphanedImports.length === 0,
+        summary: {
+          brokenResourceRefs: brokenResourceRefs.length,
+          brokenScriptLoads: brokenScriptLoads.length,
+          orphanedImports: orphanedImports.length,
+        },
+        brokenResourceRefs,
+        brokenScriptLoads,
+        orphanedImports,
+      });
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to validate project: ${error?.message || 'Unknown error'}`,
+        ['Ensure the project directory is readable']
+      );
+    }
+  }
+
+  // ============================================================
+  // Fork additions: Phase 3 - world/content tools
+  // ============================================================
+
+  /**
+   * Shared precondition checks for the tilemap tools
+   */
+  private validateTilemapArgs(args: any): any | null {
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    const scene = this.resolveProjectFile(args.projectPath, args.scenePath);
+    if (!existsSync(scene.abs)) {
+      return this.createErrorResponse(
+        `Scene file does not exist: ${args.scenePath}`,
+        ['Ensure the scene path is correct', 'Use read_scene on another scene to check structure']
+      );
+    }
+    if (args.layer !== undefined && (!Number.isInteger(Number(args.layer)) || Number(args.layer) < 0)) {
+      return this.createErrorResponse('Invalid layer: must be a non-negative integer');
+    }
+    return null;
+  }
+
+  /**
+   * Handle the tilemap_read tool
+   */
+  private async handleTilemapRead(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateTilemapArgs(args) || this.validateRegion(args.region, false);
+    if (invalid) {
+      return invalid;
+    }
+
+    const params: any = { scenePath: args.scenePath, nodePath: args.nodePath };
+    if (args.region) {
+      params.region = args.region;
+    }
+    if (args.layer !== undefined) {
+      params.layer = args.layer;
+    }
+    return await this.runStructuredOperation('tilemap_read', params, args.projectPath, [
+      'Check that nodePath points to a TileMap or TileMapLayer node',
+      'Use read_scene to inspect the scene structure',
+    ]);
+  }
+
+  /**
+   * Handle the tilemap_set_cells tool
+   */
+  private async handleTilemapSetCells(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateTilemapArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+    if (!Array.isArray(args.cells) || args.cells.length === 0) {
+      return this.createErrorResponse(
+        'Missing or empty cells parameter',
+        ['Pass cells as [{x, y, source, atlas: [ax, ay], alt}, ...]']
+      );
+    }
+    for (const cell of args.cells) {
+      if (typeof cell !== 'object' || cell === null || !Number.isFinite(Number(cell.x)) || !Number.isFinite(Number(cell.y))) {
+        return this.createErrorResponse(
+          `Invalid cell entry: ${JSON.stringify(cell)}`,
+          ['Each cell needs numeric x and y; source defaults to -1 (erase)']
+        );
+      }
+    }
+
+    const params: any = { scenePath: args.scenePath, nodePath: args.nodePath, cells: args.cells };
+    if (args.layer !== undefined) {
+      params.layer = args.layer;
+    }
+    return await this.runStructuredOperation('tilemap_set_cells', params, args.projectPath, [
+      'Check that nodePath points to a TileMap or TileMapLayer node',
+      'Check that source refers to a valid TileSet source id (use tilemap_read to see existing cells)',
+    ]);
+  }
+
+  /**
+   * Handle the tilemap_fill_rect tool
+   */
+  private async handleTilemapFillRect(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateTilemapArgs(args) || this.validateRegion(args.region, true);
+    if (invalid) {
+      return invalid;
+    }
+    if (!Number.isInteger(Number(args.source))) {
+      return this.createErrorResponse(
+        'Missing required parameter: source',
+        ['Pass the TileSet source id to fill with, or -1 to erase the region']
+      );
+    }
+
+    const params: any = {
+      scenePath: args.scenePath,
+      nodePath: args.nodePath,
+      region: args.region,
+      source: args.source,
+    };
+    if (args.atlas !== undefined) {
+      params.atlas = args.atlas;
+    }
+    if (args.alt !== undefined) {
+      params.alt = args.alt;
+    }
+    if (args.layer !== undefined) {
+      params.layer = args.layer;
+    }
+    return await this.runStructuredOperation('tilemap_fill_rect', params, args.projectPath, [
+      'Check that nodePath points to a TileMap or TileMapLayer node',
+      'Check that source refers to a valid TileSet source id',
+    ]);
+  }
+
+  /**
+   * Handle the tilemap_copy tool
+   */
+  private async handleTilemapCopy(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateTilemapArgs(args) || this.validateRegion(args.region, true);
+    if (invalid) {
+      return invalid;
+    }
+
+    const params: any = { scenePath: args.scenePath, nodePath: args.nodePath, region: args.region };
+    if (args.layer !== undefined) {
+      params.layer = args.layer;
+    }
+    return await this.runStructuredOperation('tilemap_copy', params, args.projectPath, [
+      'Check that nodePath points to a TileMap or TileMapLayer node',
+    ]);
+  }
+
+  /**
+   * Handle the tilemap_paste tool
+   */
+  private async handleTilemapPaste(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateTilemapArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+    if (typeof args.template !== 'object' || args.template === null || !Array.isArray(args.template.cells)) {
+      return this.createErrorResponse(
+        'Missing or invalid template parameter',
+        ['Pass the template object returned by tilemap_copy: {width, height, cells}']
+      );
+    }
+    if (
+      !Array.isArray(args.position) ||
+      args.position.length !== 2 ||
+      args.position.some((v: any) => !Number.isFinite(Number(v)))
+    ) {
+      return this.createErrorResponse('Invalid position: expected [x, y] cell coordinates');
+    }
+
+    const params: any = {
+      scenePath: args.scenePath,
+      nodePath: args.nodePath,
+      template: args.template,
+      position: args.position,
+    };
+    if (args.clear !== undefined) {
+      params.clear = args.clear === true;
+    }
+    if (args.layer !== undefined) {
+      params.layer = args.layer;
+    }
+    return await this.runStructuredOperation('tilemap_paste', params, args.projectPath, [
+      'Check that nodePath points to a TileMap or TileMapLayer node',
+    ]);
+  }
+
+  /**
+   * Handle the batch_add_nodes tool
+   */
+  private async handleBatchAddNodes(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scenePath']);
+    if (invalid) {
+      return invalid;
+    }
+    const scene = this.resolveProjectFile(args.projectPath, args.scenePath);
+    if (!existsSync(scene.abs)) {
+      return this.createErrorResponse(
+        `Scene file does not exist: ${args.scenePath}`,
+        ['Use create_scene to create a new scene first']
+      );
+    }
+    if (!Array.isArray(args.nodes) || args.nodes.length === 0) {
+      return this.createErrorResponse(
+        'Missing or empty nodes parameter',
+        ['Pass nodes as [{nodeType, nodeName, parentNodePath, properties}, ...]']
+      );
+    }
+    for (const node of args.nodes) {
+      if (typeof node !== 'object' || node === null || !node.nodeType || !node.nodeName) {
+        return this.createErrorResponse(
+          `Invalid node entry: ${JSON.stringify(node)}`,
+          ['Each node needs nodeType and nodeName']
+        );
+      }
+      if (!this.validateClassName(node.nodeType)) {
+        return this.createErrorResponse(
+          `Invalid nodeType: ${node.nodeType}`,
+          ['nodeType must be a built-in Godot class name (no paths, no file extensions)']
+        );
+      }
+      if (node.parentNodePath && !this.validatePath(node.parentNodePath)) {
+        return this.createErrorResponse(`Invalid parentNodePath: ${node.parentNodePath}`);
+      }
+    }
+
+    return await this.runStructuredOperation(
+      'batch_add_nodes',
+      { scenePath: args.scenePath, nodes: args.nodes },
+      args.projectPath,
+      [
+        'Check that every nodeType is a valid, instantiable Godot class',
+        'Check that parent node paths exist (nodes are added in array order)',
+      ]
+    );
+  }
+
+  // ============================================================
+  // Fork additions: Phase 4 - signal tools
+  // ============================================================
+
+  /**
+   * Validate an identifier used as a signal or method name
+   */
+  private validateIdentifier(name: any): boolean {
+    return typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+  }
+
+  /**
+   * Handle the signal_list tool
+   */
+  private async handleSignalList(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    return await this.runStructuredOperation(
+      'signal_list',
+      { scenePath: args.scenePath, nodePath: args.nodePath },
+      args.projectPath,
+      ['Use read_scene to check the node path']
+    );
+  }
+
+  /**
+   * Shared validation for signal_connect / signal_disconnect
+   */
+  private validateSignalWiringArgs(args: any): any | null {
+    const invalid = this.validateProjectArgs(args, [
+      'projectPath',
+      'scenePath',
+      'sourceNodePath',
+      'targetNodePath',
+    ]);
+    if (invalid) {
+      return invalid;
+    }
+    if (!this.validateIdentifier(args.signalName)) {
+      return this.createErrorResponse(
+        'Invalid or missing signalName',
+        ['Use signal_list to see the signals available on the source node']
+      );
+    }
+    if (!this.validateIdentifier(args.targetMethod)) {
+      return this.createErrorResponse(
+        'Invalid or missing targetMethod',
+        ['targetMethod must be a plain method name, e.g. "_on_player_died"']
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Handle the signal_connect tool
+   */
+  private async handleSignalConnect(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSignalWiringArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+
+    return await this.runStructuredOperation(
+      'signal_connect',
+      {
+        scenePath: args.scenePath,
+        sourceNodePath: args.sourceNodePath,
+        signalName: args.signalName,
+        targetNodePath: args.targetNodePath,
+        targetMethod: args.targetMethod,
+      },
+      args.projectPath,
+      [
+        'Use signal_list to see available signals and existing connections',
+        'Use read_scene to check node paths',
+      ]
+    );
+  }
+
+  /**
+   * Handle the signal_disconnect tool
+   */
+  private async handleSignalDisconnect(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSignalWiringArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+
+    return await this.runStructuredOperation(
+      'signal_disconnect',
+      {
+        scenePath: args.scenePath,
+        sourceNodePath: args.sourceNodePath,
+        signalName: args.signalName,
+        targetNodePath: args.targetNodePath,
+        targetMethod: args.targetMethod,
+      },
+      args.projectPath,
+      ['Use signal_list to see the connections that currently exist']
+    );
+  }
+
+  /**
+   * Handle the signal_emit tool
+   */
+  private async handleSignalEmit(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (!this.validateIdentifier(args.signalName)) {
+      return this.createErrorResponse(
+        'Invalid or missing signalName',
+        ['Use signal_list to see the signals available on the node']
+      );
+    }
+    if (args.args !== undefined) {
+      if (!Array.isArray(args.args)) {
+        return this.createErrorResponse('args must be an array');
+      }
+      for (const value of args.args) {
+        if (!['number', 'string', 'boolean'].includes(typeof value)) {
+          return this.createErrorResponse(
+            `Unsupported signal argument: ${JSON.stringify(value)}`,
+            ['signal_emit supports number, string, and boolean arguments only']
+          );
+        }
+      }
+    }
+
+    const params: any = {
+      scenePath: args.scenePath,
+      nodePath: args.nodePath,
+      signalName: args.signalName,
+    };
+    if (args.args !== undefined) {
+      params.args = args.args;
+    }
+
+    const solutions = [
+      'Use signal_list to see the signals available on the node',
+      'Check the argument count matches the signal definition',
+    ];
+    try {
+      const { stdout, stderr } = await this.executeOperation('signal_emit', params, args.projectPath);
+      const result = this.parseOperationResult(stdout);
+      if (!result) {
+        return this.createErrorResponse(
+          `Operation signal_emit returned no result.\nstdout: ${stdout}\nstderr: ${stderr}`,
+          solutions
+        );
+      }
+      if (result.success === false) {
+        return this.createErrorResponse(`signal_emit failed: ${result.error}`, solutions);
+      }
+      // Handler side effects (prints, script errors) are the point of this tool,
+      // so return the classified process output along with the result
+      const { errors, warnings, prints } = this.classifyGodotOutput(stdout, stderr);
+      result.output = {
+        errors,
+        warnings,
+        prints: prints.filter(
+          (line) =>
+            !line.startsWith('GODOT_MCP_RESULT:') &&
+            !line.startsWith('[INFO]') &&
+            !line.startsWith('Godot Engine v')
+        ),
+      };
+      return this.createJsonResponse(result);
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to execute signal_emit: ${error?.message || 'Unknown error'}`,
+        ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
       );
     }
   }
