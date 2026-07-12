@@ -95,6 +95,14 @@ func _init():
             signal_disconnect(params)
         "signal_emit":
             signal_emit(params)
+        "set_node_properties":
+            set_node_properties(params)
+        "remove_node":
+            remove_node(params)
+        "instance_scene":
+            instance_scene(params)
+        "load_audio":
+            load_audio(params)
         _:
             log_error("Unknown operation: " + operation)
             quit(1)
@@ -1828,4 +1836,167 @@ func signal_emit(params):
         "signal": signal_name,
         "args": args,
         "listeners": listener_count
+    })
+
+# --- Scene editing operations ---
+
+# Apply property values to a node in the tree, shared by set_node_properties,
+# instance_scene, and load_audio. Returns {"changed": {...}, "errors": [...]}.
+func apply_node_properties(node, properties):
+    var changed = {}
+    var errors = []
+    for property in properties:
+        if not (property in node):
+            errors.append("Node '" + str(node.name) + "' has no property '" + property + "'")
+            continue
+        var raw_value = properties[property]
+        var value = coerce_property_value(node, property, raw_value)
+        if value == null and typeof(raw_value) == TYPE_STRING and raw_value.begins_with("res://"):
+            errors.append("Failed to load resource for property '" + property + "': " + raw_value)
+            continue
+        node.set(property, value)
+        changed[property] = serialize_value(node.get(property))
+    return {"changed": changed, "errors": errors}
+
+# Modify properties on an existing node and save the scene
+func set_node_properties(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = resolve_node(scene_root, params.node_path)
+    if node == null:
+        fail_op("Node not found: " + str(params.node_path))
+        return
+    var result = apply_node_properties(node, params.properties)
+    if result.changed.size() == 0:
+        fail_op("No properties were changed: " + "; ".join(result.errors))
+        return
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": result.errors.size() == 0,
+        "scene": full_path,
+        "node": str(params.node_path),
+        "changed": result.changed,
+        "errors": result.errors
+    })
+
+func count_subtree(node):
+    var count = 1
+    for child in node.get_children():
+        count += count_subtree(child)
+    return count
+
+# Remove a node (and its subtree) from a scene. Confirmation is enforced
+# server-side; by the time this runs the removal is intended.
+func remove_node(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = resolve_node(scene_root, params.node_path)
+    if node == null:
+        fail_op("Node not found: " + str(params.node_path))
+        return
+    if node == scene_root:
+        fail_op("Cannot remove the scene root. Delete the scene file instead if that is intended.")
+        return
+    var nodes_removed = count_subtree(node)
+    node.get_parent().remove_child(node)
+    node.free()
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": true,
+        "scene": full_path,
+        "removed": str(params.node_path),
+        "nodes_removed": nodes_removed
+    })
+
+# Instance a packed scene (.tscn prefab) as a child inside a host scene.
+# The child keeps its link to the source scene file, like dragging a scene
+# into the editor's scene dock.
+func instance_scene(params):
+    var host_path = normalize_res_path(params.scene_path)
+    var instance_path = normalize_res_path(params.instance_scene_path)
+    if instance_path == host_path:
+        fail_op("Cannot instance a scene into itself")
+        return
+    if not FileAccess.file_exists(instance_path):
+        fail_op("Scene to instance does not exist: " + instance_path)
+        return
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var packed_child = load(instance_path)
+    if not (packed_child is PackedScene):
+        fail_op("Not a valid scene: " + instance_path)
+        return
+    var scene_root = scene.instantiate()
+    var parent_path = params.get("parent_node_path", "root")
+    var parent = resolve_node(scene_root, parent_path)
+    if parent == null:
+        fail_op("Parent node not found: " + str(parent_path))
+        return
+    var child = packed_child.instantiate()
+    if params.get("instance_name", "") != "":
+        child.name = params.instance_name
+    var prop_result = {"changed": {}, "errors": []}
+    if params.has("properties"):
+        prop_result = apply_node_properties(child, params.properties)
+    parent.add_child(child)
+    child.owner = scene_root
+    if not save_scene_root(scene_root, host_path):
+        return
+    output_result({
+        "success": prop_result.errors.size() == 0,
+        "scene": host_path,
+        "instanced": instance_path,
+        "as": str(child.name),
+        "parent": str(parent_path),
+        "changed": prop_result.changed,
+        "errors": prop_result.errors
+    })
+
+# Load an audio file into an AudioStreamPlayer / AudioStreamPlayer2D /
+# AudioStreamPlayer3D node's stream, optionally setting player properties
+# (volume_db, autoplay, bus, pitch_scale, ...), then save the scene.
+func load_audio(params):
+    var full_path = normalize_res_path(params.scene_path)
+    var scene = load_scene_checked(params.scene_path)
+    if scene == null:
+        return
+    var scene_root = scene.instantiate()
+    var node = resolve_node(scene_root, params.node_path)
+    if node == null:
+        fail_op("Node not found: " + str(params.node_path))
+        return
+    if not (node is AudioStreamPlayer or node is AudioStreamPlayer2D or node is AudioStreamPlayer3D):
+        fail_op("Node is not an audio player (AudioStreamPlayer/2D/3D): " + node.get_class())
+        return
+    var audio_path = normalize_res_path(params.audio_path)
+    if not FileAccess.file_exists(audio_path):
+        fail_op("Audio file does not exist: " + audio_path)
+        return
+    var stream = load(audio_path)
+    if stream == null or not (stream is AudioStream):
+        fail_op("Failed to load audio stream: " + audio_path + ". If the file was added outside the editor, import it first (open the project in the editor, or run: godot --headless --path <project> --import)")
+        return
+    node.stream = stream
+    var prop_result = {"changed": {}, "errors": []}
+    if params.has("properties"):
+        prop_result = apply_node_properties(node, params.properties)
+    if not save_scene_root(scene_root, full_path):
+        return
+    output_result({
+        "success": prop_result.errors.size() == 0,
+        "scene": full_path,
+        "node": str(params.node_path),
+        "stream": audio_path,
+        "stream_class": stream.get_class(),
+        "changed": prop_result.changed,
+        "errors": prop_result.errors
     })

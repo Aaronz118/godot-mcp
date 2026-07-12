@@ -1,7 +1,7 @@
 // End-to-end test driver: speaks MCP over stdio to build/index.js.
 // Requires a local Godot 4.x install (set GODOT_PATH, or rely on auto-detection).
 // Run with: npm test   (after npm run build)
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { rmSync, mkdirSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
@@ -9,6 +9,8 @@ import { tmpdir } from 'os';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PROJ = join(tmpdir(), 'godot-mcp-e2e-testproj');
+const GODOT = process.env.GODOT_PATH
+  || (process.platform === 'darwin' ? '/Applications/Godot.app/Contents/MacOS/Godot' : 'godot');
 
 // ---- reset the test project to a known state ----
 rmSync(PROJ, { recursive: true, force: true });
@@ -88,6 +90,37 @@ script = ExtResource("2")
 tile_set = ExtResource("3")
 `);
 
+// small valid 16-bit PCM WAV so audio import/load can be exercised
+function makeWav() {
+  const sampleRate = 22050;
+  const sampleCount = 1102;
+  const data = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    data.writeInt16LE(Math.round(Math.sin(i / 10) * 8000), i * 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+mkdirSync(`${PROJ}/audio`, { recursive: true });
+writeFileSync(`${PROJ}/audio/theme.wav`, makeWav());
+
+// import pass so wav/texture resources are loadable headless (mirrors a real
+// project that has been opened in the editor)
+spawnSync(GODOT, ['--headless', '--path', PROJ, '--import'], { timeout: 120000 });
+
 const server = spawn('node', [join(REPO, 'build', 'index.js')], {
   env: { ...process.env },
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -143,10 +176,11 @@ server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initi
 
 const toolsResp = await rpc('tools/list', {});
 const toolNames = toolsResp.result.tools.map((t) => t.name);
-check('tools/list has 30 tools', toolNames.length === 30, `got ${toolNames.length}: ${toolNames.join(',')}`);
+check('tools/list has 34 tools', toolNames.length === 34, `got ${toolNames.length}: ${toolNames.join(',')}`);
 for (const t of ['read_scene', 'read_script', 'write_script', 'edit_script', 'run_and_verify', 'validate_project',
   'tilemap_read', 'tilemap_set_cells', 'tilemap_fill_rect', 'tilemap_copy', 'tilemap_paste', 'batch_add_nodes',
-  'signal_list', 'signal_connect', 'signal_disconnect', 'signal_emit']) {
+  'signal_list', 'signal_connect', 'signal_disconnect', 'signal_emit',
+  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio']) {
   check(`tool registered: ${t}`, toolNames.includes(t), '');
 }
 
@@ -247,6 +281,65 @@ check('tilemap_read region cap', r.isError && r.text.includes('max 16384'), r.te
 
 r = await callTool('tilemap_read', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player' });
 check('tilemap_read rejects non-tilemap node', r.isError && r.text.includes('not a TileMap'), r.text.slice(0, 200));
+
+// ---- scene editing tools ----
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player', properties: { position: [200, 80], visible: false } });
+check('set_node_properties', !r.isError && String(r.json?.changed?.position).includes('200'), r.text.slice(0, 300));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+const movedPlayer = r.json?.root?.children?.find((c) => c.name === 'Player');
+check('set_node_properties persisted', String(movedPlayer?.properties?.position).includes('200') && movedPlayer?.properties?.visible === false, JSON.stringify(movedPlayer?.properties));
+
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player', properties: { not_a_real_property: 1 } });
+check('set_node_properties rejects unknown property', r.isError && r.text.includes('no property'), r.text.slice(0, 200));
+
+await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player', properties: { visible: true } });
+
+// prefab instancing
+await callTool('create_scene', { projectPath: PROJ, scenePath: 'scenes/goblin.tscn', rootNodeType: 'CharacterBody2D' });
+await callTool('batch_add_nodes', { projectPath: PROJ, scenePath: 'scenes/goblin.tscn', nodes: [{ nodeType: 'Sprite2D', nodeName: 'Skin' }] });
+r = await callTool('instance_scene', {
+  projectPath: PROJ, scenePath: 'scenes/main.tscn', instanceScenePath: 'scenes/goblin.tscn',
+  parentNodePath: 'root/Enemies', instanceName: 'GoblinBoss', properties: { position: [300, 100] },
+});
+check('instance_scene', !r.isError && r.json?.as === 'GoblinBoss', r.text.slice(0, 300));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+let enemiesNode = r.json?.root?.children?.find((c) => c.name === 'Enemies');
+const boss = enemiesNode?.children?.find((c) => c.name === 'GoblinBoss');
+check('instance persisted with scene link', boss?.instance === 'res://scenes/goblin.tscn' && String(boss?.properties?.position).includes('300'), JSON.stringify(boss));
+
+r = await callTool('instance_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn', instanceScenePath: 'scenes/main.tscn' });
+check('instance_scene rejects self-instance', r.isError && r.text.includes('itself'), r.text.slice(0, 200));
+
+// remove_node
+r = await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Enemies/SpawnPoint', confirm: false });
+check('remove_node requires confirm', r.isError && r.text.includes('Confirmation required'), r.text.slice(0, 200));
+
+r = await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Enemies/SpawnPoint', confirm: true });
+check('remove_node', !r.isError && r.json?.nodes_removed === 1, r.text.slice(0, 200));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+enemiesNode = r.json?.root?.children?.find((c) => c.name === 'Enemies');
+check('remove_node persisted', !enemiesNode?.children?.some((c) => c.name === 'SpawnPoint') && enemiesNode?.children?.some((c) => c.name === 'GoblinBoss'), JSON.stringify(enemiesNode?.children?.map((c) => c.name)));
+
+r = await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root', confirm: true });
+check('remove_node rejects scene root', r.isError && r.text.includes('scene root'), r.text.slice(0, 200));
+
+// audio
+await callTool('batch_add_nodes', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodes: [{ nodeType: 'AudioStreamPlayer', nodeName: 'Music' }] });
+r = await callTool('load_audio', {
+  projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Music',
+  audioPath: 'audio/theme.wav', properties: { volume_db: -6, autoplay: true },
+});
+check('load_audio', !r.isError && String(r.json?.stream_class).includes('AudioStream'), r.text.slice(0, 300));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+const music = r.json?.root?.children?.find((c) => c.name === 'Music');
+check('load_audio persisted', music?.properties?.stream === 'res://audio/theme.wav' && music?.properties?.autoplay === true && Number(music?.properties?.volume_db) === -6, JSON.stringify(music?.properties));
+
+r = await callTool('load_audio', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player', audioPath: 'audio/theme.wav' });
+check('load_audio rejects non-player node', r.isError && r.text.includes('not an audio player'), r.text.slice(0, 200));
 
 // ---- Phase 4 ----
 r = await callTool('signal_list', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player' });

@@ -8,10 +8,12 @@ anything back** — every edit was blind. This fork adds the full read/write/ver
 signal tooling:
 
 - **Read**: parse any scene into a node-tree JSON, read scripts with metadata
-- **Write**: create/overwrite/line-edit scripts with visible diffs; batch-add nodes in one save
+- **Write**: create/overwrite/line-edit scripts with visible diffs; batch-add nodes in one save;
+  edit properties on existing nodes; remove nodes (with confirmation); instance `.tscn` prefabs
 - **Verify**: run the project headless and get back *classified* errors/warnings (not a raw log);
   statically scan for broken `res://` references and orphaned `.import` files
 - **World content**: read, set, fill, copy, and paste TileMap/TileMapLayer cells
+- **Audio**: load sounds/music into AudioStreamPlayer nodes with player settings
 - **Signals**: list, connect, disconnect, and test-emit signals, persisted into the scene file
 
 All new tools return structured JSON. Destructive operations (overwriting an existing script) require an
@@ -110,12 +112,16 @@ convention, where `root` is the scene root.
 | `write_script` | Create a `.gd` file (directories auto-created). Overwriting an existing file is refused unless `confirmOverwrite: true`. |
 | `edit_script` | Replace a 1-based inclusive line range; returns a unified diff of the change. `lineEnd = lineStart - 1` inserts; empty `newText` deletes. |
 | `batch_add_nodes` | Add many nodes in one load+save. Later entries can parent to earlier ones. `[x, y]` property values become `Vector2`/`Vector2i`/`Vector3`/`Color` where the property expects one; `res://` strings load resources. |
+| `set_node_properties` | Modify properties on an existing node (move a placed asset, toggle visibility, swap a resource) with the same value coercion as `batch_add_nodes`. |
+| `remove_node` | Remove a node and its subtree. Destructive: requires `confirm: true`. |
+| `instance_scene` | Place a `.tscn` prefab as a child inside a host scene (like dragging a scene into the editor dock); the instance keeps its link to the source scene. Optional properties (e.g. position) apply to the instance root. |
+| `load_audio` | Load a sound/music file (wav/ogg/mp3) into an `AudioStreamPlayer`/`2D`/`3D` node's stream, with optional player properties (`volume_db`, `autoplay`, `bus`, ...). |
 
 ### Verify loop
 
 | Tool | Description |
 |------|-------------|
-| `run_and_verify` | Run the project (or one scene) headless until exit or `timeoutMs` (default 15s). Returns exit code, classified `errors` / `warnings` (with `at:` source locations attached) and `prints`, instead of a raw dump. `quitAfterFrames` maps to Godot's `--quit-after`. `includeSceneTree: true` also returns the runtime node tree (instanced sub-scenes expanded, `_ready` executed). Timing out is normal for a game with no quit condition. |
+| `run_and_verify` | Run the project (or one scene) headless until exit or `timeoutMs` (default 15s). Returns exit code, classified `errors` / `warnings` (with `at:` source locations attached) and `prints`, instead of a raw dump. Exit-leak reports caused by the forced quit (e.g. an autoplaying music stream) are listed separately as `shutdownNotes`, not errors. `quitAfterFrames` maps to Godot's `--quit-after`. `includeSceneTree: true` also returns the runtime node tree (instanced sub-scenes expanded, `_ready` executed). Timing out is normal for a game with no quit condition. |
 | `validate_project` | Static scan: missing `ext_resource` paths in `.tscn`/`.tres`, broken `preload()`/`load()` literals in `.gd` files, dead `res://` references in `project.godot`, and orphaned `.import` files. |
 
 ### Tilemap tools

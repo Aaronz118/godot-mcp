@@ -1395,6 +1395,122 @@ class GodotServer {
             required: ['projectPath', 'scenePath', 'nodePath', 'signalName'],
           },
         },
+        {
+          name: 'set_node_properties',
+          description: 'Modify properties on an existing node in a scene and save. Values: numbers/strings/bools; "res://" strings load resources; [x, y] arrays become Vector2/Vector2i/Vector3/Color where the property expects one.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the node to modify (e.g. "root/Player/Sprite")',
+              },
+              properties: {
+                type: 'object',
+                description: 'Property name -> value map to apply (e.g. {"position": [100, 50], "visible": false})',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'properties'],
+          },
+        },
+        {
+          name: 'remove_node',
+          description: 'Remove a node and its entire subtree from a scene. Destructive: requires confirm: true.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the node to remove (the scene root cannot be removed)',
+              },
+              confirm: {
+                type: 'boolean',
+                description: 'Must be true to actually remove the node',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'confirm'],
+          },
+        },
+        {
+          name: 'instance_scene',
+          description: 'Place a packed scene (.tscn prefab) as a child inside a host scene, like dragging a scene into the editor dock. The instance keeps its link to the source scene. Optional properties (e.g. position) are applied to the instance root.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Host scene file to modify (relative to project)',
+              },
+              instanceScenePath: {
+                type: 'string',
+                description: 'Scene file to instance into the host (relative to project)',
+              },
+              parentNodePath: {
+                type: 'string',
+                description: 'Parent node for the instance (default "root")',
+              },
+              instanceName: {
+                type: 'string',
+                description: 'Optional name for the instanced node (defaults to the source scene root name)',
+              },
+              properties: {
+                type: 'object',
+                description: 'Optional properties for the instance root (e.g. {"position": [320, 240]})',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'instanceScenePath'],
+          },
+        },
+        {
+          name: 'load_audio',
+          description: 'Load a sound/music file (wav/ogg/mp3) into an AudioStreamPlayer, AudioStreamPlayer2D, or AudioStreamPlayer3D node, optionally setting player properties (volume_db, autoplay, bus, pitch_scale, ...). Files added outside the editor must be imported first (godot --headless --import).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scenePath: {
+                type: 'string',
+                description: 'Path to the scene file (relative to project)',
+              },
+              nodePath: {
+                type: 'string',
+                description: 'Path to the audio player node (e.g. "root/Music")',
+              },
+              audioPath: {
+                type: 'string',
+                description: 'Path to the audio file (relative to project)',
+              },
+              properties: {
+                type: 'object',
+                description: 'Optional player properties (e.g. {"volume_db": -6, "autoplay": true, "bus": "Music"})',
+              },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'audioPath'],
+          },
+        },
       ],
     }));
 
@@ -1462,6 +1578,14 @@ class GodotServer {
           return await this.handleSignalDisconnect(request.params.arguments);
         case 'signal_emit':
           return await this.handleSignalEmit(request.params.arguments);
+        case 'set_node_properties':
+          return await this.handleSetNodeProperties(request.params.arguments);
+        case 'remove_node':
+          return await this.handleRemoveNode(request.params.arguments);
+        case 'instance_scene':
+          return await this.handleInstanceScene(request.params.arguments);
+        case 'load_audio':
+          return await this.handleLoadAudio(request.params.arguments);
         default:
           throw new McpError(
             ErrorCode.MethodNotFound,
@@ -2837,11 +2961,19 @@ class GodotServer {
     errors: Array<{ message: string; location?: string }>;
     warnings: Array<{ message: string; location?: string }>;
     prints: string[];
+    shutdownNotes: Array<{ message: string; location?: string }>;
   } {
     const errors: Array<{ message: string; location?: string }> = [];
     const warnings: Array<{ message: string; location?: string }> = [];
     const prints: string[] = [];
+    const shutdownNotes: Array<{ message: string; location?: string }> = [];
     let last: { message: string; location?: string } | null = null;
+
+    // Leak reports at exit are expected when a running game is force-quit
+    // (--quit-after or timeout kill), e.g. an autoplaying audio stream still
+    // in use. Real problems, if any, will also show up as ordinary errors.
+    const isShutdownNoise = (line: string): boolean =>
+      /(resources still in use at exit|ObjectDB instances (were )?leaked)/.test(line);
 
     for (const raw of [...stdout.split('\n'), ...stderr.split('\n')]) {
       const line = raw.replace(/\r$/, '');
@@ -2854,20 +2986,21 @@ class GodotServer {
         last = null;
         continue;
       }
-      if (/^(SCRIPT ERROR:|ERROR:|USER ERROR:)/.test(trimmed)) {
+      if (/^(SCRIPT ERROR:|ERROR:|USER ERROR:|WARNING:|USER WARNING:)/.test(trimmed)) {
         last = { message: trimmed };
-        errors.push(last);
-        continue;
-      }
-      if (/^(WARNING:|USER WARNING:)/.test(trimmed)) {
-        last = { message: trimmed };
-        warnings.push(last);
+        if (isShutdownNoise(trimmed)) {
+          shutdownNotes.push(last);
+        } else if (/^(SCRIPT ERROR:|ERROR:|USER ERROR:)/.test(trimmed)) {
+          errors.push(last);
+        } else {
+          warnings.push(last);
+        }
         continue;
       }
       prints.push(line);
     }
 
-    return { errors, warnings, prints };
+    return { errors, warnings, prints, shutdownNotes };
   }
 
   /**
@@ -3172,7 +3305,7 @@ class GodotServer {
       );
     }
 
-    const { errors, warnings, prints } = this.classifyGodotOutput(run.stdout, run.stderr);
+    const { errors, warnings, prints, shutdownNotes } = this.classifyGodotOutput(run.stdout, run.stderr);
     const maxPrints = 200;
     const result: any = {
       exitCode: run.exitCode,
@@ -3185,6 +3318,10 @@ class GodotServer {
       warnings,
       prints: prints.slice(-maxPrints),
     };
+    if (shutdownNotes.length > 0) {
+      // Leak reports from the forced quit; expected for a running game, listed separately
+      result.shutdownNotes = shutdownNotes;
+    }
     if (prints.length > maxPrints) {
       result.printsTruncated = prints.length - maxPrints;
     }
@@ -3724,6 +3861,153 @@ class GodotServer {
         ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
       );
     }
+  }
+
+  // ============================================================
+  // Fork additions: scene editing and audio tools
+  // ============================================================
+
+  /**
+   * Shared precondition checks for tools operating on an existing scene
+   */
+  private validateSceneArgs(args: any, requiredKeys: string[]): any | null {
+    const invalid = this.validateProjectArgs(args, requiredKeys);
+    if (invalid) {
+      return invalid;
+    }
+    const scene = this.resolveProjectFile(args.projectPath, args.scenePath);
+    if (!existsSync(scene.abs)) {
+      return this.createErrorResponse(
+        `Scene file does not exist: ${args.scenePath}`,
+        ['Ensure the scene path is correct', 'Use create_scene to create a new scene first']
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Handle the set_node_properties tool
+   */
+  private async handleSetNodeProperties(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (typeof args.properties !== 'object' || args.properties === null || Array.isArray(args.properties)
+      || Object.keys(args.properties).length === 0) {
+      return this.createErrorResponse(
+        'Missing or empty properties parameter',
+        ['Pass properties as an object, e.g. {"position": [100, 50], "visible": false}']
+      );
+    }
+
+    return await this.runStructuredOperation(
+      'set_node_properties',
+      { scenePath: args.scenePath, nodePath: args.nodePath, properties: args.properties },
+      args.projectPath,
+      [
+        'Use read_scene to check the node path and current properties',
+        'Property names are the snake_case Godot names (e.g. "position", "volume_db")',
+      ]
+    );
+  }
+
+  /**
+   * Handle the remove_node tool
+   */
+  private async handleRemoveNode(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (args.confirm !== true) {
+      return this.createErrorResponse(
+        `Removing '${args.nodePath}' deletes the node and its entire subtree from ${args.scenePath}. Confirmation required.`,
+        [
+          'Pass confirm: true to remove the node',
+          'Use read_scene first to see what the subtree contains',
+        ]
+      );
+    }
+
+    return await this.runStructuredOperation(
+      'remove_node',
+      { scenePath: args.scenePath, nodePath: args.nodePath },
+      args.projectPath,
+      ['Use read_scene to check the node path']
+    );
+  }
+
+  /**
+   * Handle the instance_scene tool
+   */
+  private async handleInstanceScene(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'instanceScenePath']);
+    if (invalid) {
+      return invalid;
+    }
+    const instance = this.resolveProjectFile(args.projectPath, args.instanceScenePath);
+    if (!existsSync(instance.abs)) {
+      return this.createErrorResponse(
+        `Scene to instance does not exist: ${args.instanceScenePath}`,
+        ['Ensure the path is correct', 'Use list_projects/get_project_info to explore the project']
+      );
+    }
+    if (args.parentNodePath && !this.validatePath(args.parentNodePath)) {
+      return this.createErrorResponse(`Invalid parentNodePath: ${args.parentNodePath}`);
+    }
+
+    const params: any = {
+      scenePath: args.scenePath,
+      instanceScenePath: args.instanceScenePath,
+    };
+    if (args.parentNodePath) {
+      params.parentNodePath = args.parentNodePath;
+    }
+    if (args.instanceName) {
+      params.instanceName = args.instanceName;
+    }
+    if (args.properties) {
+      params.properties = args.properties;
+    }
+    return await this.runStructuredOperation('instance_scene', params, args.projectPath, [
+      'Check that the parent node path exists (use read_scene)',
+      'A scene cannot be instanced into itself or into one of its own instances',
+    ]);
+  }
+
+  /**
+   * Handle the load_audio tool
+   */
+  private async handleLoadAudio(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath', 'audioPath']);
+    if (invalid) {
+      return invalid;
+    }
+    const audio = this.resolveProjectFile(args.projectPath, args.audioPath);
+    if (!existsSync(audio.abs)) {
+      return this.createErrorResponse(
+        `Audio file does not exist: ${args.audioPath}`,
+        ['Ensure the audio path is correct', 'Supported formats: wav, ogg, mp3']
+      );
+    }
+
+    const params: any = {
+      scenePath: args.scenePath,
+      nodePath: args.nodePath,
+      audioPath: args.audioPath,
+    };
+    if (args.properties) {
+      params.properties = args.properties;
+    }
+    return await this.runStructuredOperation('load_audio', params, args.projectPath, [
+      'The node must be an AudioStreamPlayer, AudioStreamPlayer2D, or AudioStreamPlayer3D (add one with add_node/batch_add_nodes)',
+      'Audio files added outside the editor must be imported: run godot --headless --path <project> --import once, or open the project in the editor',
+    ]);
   }
 
   /**
