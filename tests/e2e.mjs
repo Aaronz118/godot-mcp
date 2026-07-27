@@ -1,7 +1,7 @@
 // End-to-end test driver: speaks MCP over stdio to build/index.js.
 // Requires a local Godot 4.x install (set GODOT_PATH, or rely on auto-detection).
 // Run with: npm test   (after npm run build)
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import { rmSync, mkdirSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
@@ -9,8 +9,6 @@ import { tmpdir } from 'os';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PROJ = join(tmpdir(), 'godot-mcp-e2e-testproj');
-const GODOT = process.env.GODOT_PATH
-  || (process.platform === 'darwin' ? '/Applications/Godot.app/Contents/MacOS/Godot' : 'godot');
 
 // ---- reset the test project to a known state ----
 rmSync(PROJ, { recursive: true, force: true });
@@ -117,9 +115,34 @@ function makeWav() {
 mkdirSync(`${PROJ}/audio`, { recursive: true });
 writeFileSync(`${PROJ}/audio/theme.wav`, makeWav());
 
-// import pass so wav/texture resources are loadable headless (mirrors a real
-// project that has been opened in the editor)
-spawnSync(GODOT, ['--headless', '--path', PROJ, '--import'], { timeout: 120000 });
+// Minimal self-contained glTF 2.0 (embedded base64 buffer, no external .bin):
+// a single triangle mesh under a named node. Exercises the same
+// "imported model -> PackedScene" pipeline as a purchased FBX would, without
+// needing a real asset on disk. Node/mesh names mirror a typical character import.
+function makeGltf() {
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const indices = new Uint16Array([0, 1, 2]);
+  const combined = Buffer.concat([Buffer.from(positions.buffer), Buffer.from(indices.buffer)]);
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: 'Body', mesh: 0 }],
+    meshes: [{ name: 'BodyMesh', primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    buffers: [{ uri: `data:application/octet-stream;base64,${combined.toString('base64')}`, byteLength: combined.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: positions.byteLength, target: 34962 },
+      { buffer: 0, byteOffset: positions.byteLength, byteLength: indices.byteLength, target: 34963 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+    ],
+  };
+  return JSON.stringify(gltf, null, 2);
+}
+mkdirSync(`${PROJ}/models`, { recursive: true });
+writeFileSync(`${PROJ}/models/character.gltf`, makeGltf());
 
 const server = spawn('node', [join(REPO, 'build', 'index.js')], {
   env: { ...process.env },
@@ -176,16 +199,26 @@ server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initi
 
 const toolsResp = await rpc('tools/list', {});
 const toolNames = toolsResp.result.tools.map((t) => t.name);
-check('tools/list has 34 tools', toolNames.length === 34, `got ${toolNames.length}: ${toolNames.join(',')}`);
+check('tools/list has 35 tools', toolNames.length === 35, `got ${toolNames.length}: ${toolNames.join(',')}`);
 for (const t of ['read_scene', 'read_script', 'write_script', 'edit_script', 'run_and_verify', 'validate_project',
   'tilemap_read', 'tilemap_set_cells', 'tilemap_fill_rect', 'tilemap_copy', 'tilemap_paste', 'batch_add_nodes',
   'signal_list', 'signal_connect', 'signal_disconnect', 'signal_emit',
-  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio']) {
+  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio', 'run_import']) {
   check(`tool registered: ${t}`, toolNames.includes(t), '');
 }
 
+// ---- run_import: must run before anything that loads the wav/gltf fixtures ----
+let r = await callTool('run_import', { projectPath: PROJ, timeoutMs: 60000 });
+check('run_import', !r.isError && r.json?.exitCode === 0 && r.json?.timedOut === false, r.text.slice(0, 400));
+
+r = await callTool('instance_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn', instanceScenePath: 'models/character.gltf', instanceName: 'PreImportCheck' });
+// This assertion exists to catch a regression in run_import itself: if the check above
+// passes spuriously, this instance would still fail without a working import pass.
+check('run_import unblocks model loading (sanity)', !r.isError, r.text.slice(0, 300));
+await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/PreImportCheck', confirm: true });
+
 // ---- base tools still work ----
-let r = await callTool('get_godot_version', {});
+r = await callTool('get_godot_version', {});
 check('base get_godot_version', !r.isError && r.text.startsWith('4.'), r.text);
 
 r = await callTool('create_scene', { projectPath: PROJ, scenePath: 'scenes/extra.tscn', rootNodeType: 'Node2D' });
@@ -340,6 +373,44 @@ check('load_audio persisted', music?.properties?.stream === 'res://audio/theme.w
 
 r = await callTool('load_audio', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player', audioPath: 'audio/theme.wav' });
 check('load_audio rejects non-player node', r.isError && r.text.includes('not an audio player'), r.text.slice(0, 200));
+
+// ---- 3D model import/instancing (GO-52) ----
+// read_scene on the imported model itself confirms Godot treats it as an
+// ordinary PackedScene: a MeshInstance3D child with a resolvable mesh property
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'models/character.gltf' });
+const bodyNode = r.json?.root?.children?.find((c) => c.name === 'Body');
+check('read_scene on imported model', !r.isError && bodyNode?.type === 'MeshInstance3D' && typeof bodyNode?.properties?.mesh === 'string', JSON.stringify(bodyNode));
+const meshSubPath = bodyNode?.properties?.mesh; // e.g. "res://models/character.gltf::ArrayMesh_xxxxx"
+check('mesh sub-resource uses res://file::Id addressing', typeof meshSubPath === 'string' && meshSubPath.startsWith('res://models/character.gltf::'), String(meshSubPath));
+
+r = await callTool('instance_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn', instanceScenePath: 'models/character.gltf', parentNodePath: 'root/Enemies', instanceName: 'Merchant', properties: { position: [50, 0, 50] } });
+check('instance_scene on a non-.tscn model file', !r.isError && r.json?.as === 'Merchant', r.text.slice(0, 300));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+const enemiesForModel = r.json?.root?.children?.find((c) => c.name === 'Enemies');
+const merchant = enemiesForModel?.children?.find((c) => c.name === 'Merchant');
+check('model instance persisted with source link', merchant?.instance === 'res://models/character.gltf', JSON.stringify(merchant));
+
+// run_and_verify's runtime tree expands the instance, unlike read_scene
+r = await callTool('run_and_verify', { projectPath: PROJ, quitAfterFrames: 2, includeSceneTree: true, timeoutMs: 30000 });
+const merchantRuntime = r.json?.sceneTree?.children
+  ?.flatMap((c) => c.children ?? [])
+  ?.find((c) => c.name === 'Merchant');
+check('run_and_verify scene tree expands model instance', merchantRuntime?.children?.some((c) => c.name === 'Body' && c.type === 'MeshInstance3D'), JSON.stringify(merchantRuntime));
+
+// set_node_properties can point a bare MeshInstance3D at the sub-resource path;
+// this works (load() resolves it) but Godot embeds a copy into the host scene
+// rather than keeping a live link back to the source model - verified by checking
+// the property reads back with the HOST scene's path, not the model's
+await callTool('batch_add_nodes', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodes: [{ nodeType: 'MeshInstance3D', nodeName: 'DetachedMesh' }] });
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/DetachedMesh', properties: { mesh: meshSubPath } });
+check('set_node_properties accepts model sub-resource path', !r.isError && r.json?.changed?.mesh === meshSubPath, r.text.slice(0, 300));
+
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'scenes/main.tscn' });
+const detached = r.json?.root?.children?.find((c) => c.name === 'DetachedMesh');
+check('sub-resource mesh gets embedded in host scene, not live-linked', detached?.properties?.mesh?.startsWith('res://scenes/main.tscn::'), String(detached?.properties?.mesh));
+
+await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/DetachedMesh', confirm: true });
 
 // ---- Phase 4 ----
 r = await callTool('signal_list', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player' });

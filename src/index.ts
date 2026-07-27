@@ -833,7 +833,7 @@ class GodotServer {
         },
         {
           name: 'load_sprite',
-          description: 'Load a sprite into a Sprite2D node',
+          description: 'Load a texture into a Sprite2D, Sprite3D, or TextureRect node',
           inputSchema: {
             type: 'object',
             properties: {
@@ -847,7 +847,7 @@ class GodotServer {
               },
               nodePath: {
                 type: 'string',
-                description: 'Path to the Sprite2D node (e.g., "root/Player/Sprite2D")',
+                description: 'Path to the Sprite2D, Sprite3D, or TextureRect node (e.g., "root/Player/Sprite2D")',
               },
               texturePath: {
                 type: 'string',
@@ -1030,6 +1030,24 @@ class GodotServer {
               },
             },
             required: ['projectPath', 'scriptPath', 'lineStart', 'lineEnd', 'newText'],
+          },
+        },
+        {
+          name: 'run_import',
+          description: 'Run Godot\'s import pipeline headless (godot --headless --import) and wait for it to finish. Required before any asset copied into the project outside the editor (FBX/glTF models, textures, audio, ...) can be loaded, referenced, or instanced by other tools - they will fail with a missing .import sidecar until this runs.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'How long to let the import run before killing it (default 120000, max 600000). Large asset batches can take a while.',
+              },
+            },
+            required: ['projectPath'],
           },
         },
         {
@@ -1397,7 +1415,7 @@ class GodotServer {
         },
         {
           name: 'set_node_properties',
-          description: 'Modify properties on an existing node in a scene and save. Values: numbers/strings/bools; "res://" strings load resources; [x, y] arrays become Vector2/Vector2i/Vector3/Color where the property expects one.',
+          description: 'Modify properties on an existing node in a scene and save. Values: numbers/strings/bools; "res://" strings load resources; [x, y] arrays become Vector2/Vector2i/Vector3/Color where the property expects one. Sub-resources inside an imported model can be addressed as "res://model.gltf::ResourceName" (e.g. a mesh baked in an FBX/glTF) - confirmed working, but note this embeds a copy of the resource into the target scene rather than keeping a live link back to the source file; reimporting the model will NOT update it. For a live-linked whole model, use instance_scene instead.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -1449,7 +1467,7 @@ class GodotServer {
         },
         {
           name: 'instance_scene',
-          description: 'Place a packed scene (.tscn prefab) as a child inside a host scene, like dragging a scene into the editor dock. The instance keeps its link to the source scene. Optional properties (e.g. position) are applied to the instance root.',
+          description: 'Place a packed scene as a child inside a host scene, like dragging a scene into the editor dock. Works for .tscn prefabs and for imported 3D models (.fbx, .gltf/.glb, .obj) - Godot treats an imported model as a PackedScene, confirmed against a real imported .gltf. Run run_import first if the model was added outside the editor. The instance keeps its link to the source file (reimporting the model updates every placement). Optional properties (e.g. position) are applied to the instance root.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -1586,6 +1604,8 @@ class GodotServer {
           return await this.handleInstanceScene(request.params.arguments);
         case 'load_audio':
           return await this.handleLoadAudio(request.params.arguments);
+        case 'run_import':
+          return await this.handleRunImport(request.params.arguments);
         default:
           throw new McpError(
             ErrorCode.MethodNotFound,
@@ -2975,8 +2995,12 @@ class GodotServer {
     const isShutdownNoise = (line: string): boolean =>
       /(resources still in use at exit|ObjectDB instances (were )?leaked)/.test(line);
 
+    // Import progress bars print ANSI color codes; strip them so classified
+    // output (and any diff/log a human reads) isn't full of escape sequences
+    const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, '');
+
     for (const raw of [...stdout.split('\n'), ...stderr.split('\n')]) {
-      const line = raw.replace(/\r$/, '');
+      const line = stripAnsi(raw.replace(/\r$/, ''));
       const trimmed = line.trim();
       if (!trimmed) {
         continue;
@@ -3231,6 +3255,106 @@ class GodotServer {
   // ============================================================
 
   /**
+   * Spawn a headless Godot CLI invocation, collecting stdout/stderr and
+   * killing it if it runs past timeoutMs. Shared by run_and_verify (running
+   * the game) and run_import (running the import pipeline) since both are
+   * bare CLI invocations with no .gd operation script involved.
+   */
+  private spawnGodotWithTimeout(
+    cmdArgs: string[],
+    timeoutMs: number
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; spawnError?: string }> {
+    return new Promise((resolve) => {
+      const child = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, timeoutMs);
+      child.stdout?.on('data', (data: Buffer) => {
+        stdout += data.toString();
+      });
+      child.stderr?.on('data', (data: Buffer) => {
+        stderr += data.toString();
+      });
+      child.on('error', (err: Error) => {
+        clearTimeout(timer);
+        resolve({ stdout, stderr, exitCode: null, timedOut, spawnError: err.message });
+      });
+      child.on('close', (code: number | null) => {
+        clearTimeout(timer);
+        resolve({ stdout, stderr, exitCode: code, timedOut });
+      });
+    });
+  }
+
+  /**
+   * Handle the run_import tool
+   */
+  private async handleRunImport(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath']);
+    if (invalid) {
+      return invalid;
+    }
+
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) {
+        return this.createErrorResponse(
+          'Could not find a valid Godot executable path',
+          [
+            'Ensure Godot is installed correctly',
+            'Set GODOT_PATH environment variable to specify the correct path',
+          ]
+        );
+      }
+    }
+
+    // Large asset batches (FBX/glTF packs, texture sets) can take a while to
+    // import, so this defaults far more generous than run_and_verify's 15s.
+    const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 120000, 5000), 600000);
+    const cmdArgs = ['--headless', '--path', args.projectPath, '--import'];
+
+    this.logDebug(`run_import: ${this.godotPath} ${cmdArgs.join(' ')} (timeout ${timeoutMs}ms)`);
+    const startTime = Date.now();
+    const run = await this.spawnGodotWithTimeout(cmdArgs, timeoutMs);
+
+    if (run.spawnError) {
+      return this.createErrorResponse(
+        `Failed to run Godot import: ${run.spawnError}`,
+        ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
+      );
+    }
+
+    const { errors, warnings, prints, shutdownNotes } = this.classifyGodotOutput(run.stdout, run.stderr);
+    const maxPrints = 200;
+    const result: any = {
+      exitCode: run.exitCode,
+      timedOut: run.timedOut,
+      durationMs: Date.now() - startTime,
+      errorCount: errors.length,
+      warningCount: warnings.length,
+      errors,
+      warnings,
+      prints: prints.slice(-maxPrints),
+    };
+    if (shutdownNotes.length > 0) {
+      result.shutdownNotes = shutdownNotes;
+    }
+    if (prints.length > maxPrints) {
+      result.printsTruncated = prints.length - maxPrints;
+    }
+    if (run.timedOut) {
+      result.timeoutNote = 'Import did not finish within timeoutMs. Re-run with a larger timeoutMs, or split the asset batch and import in smaller groups.';
+    }
+
+    return this.createJsonResponse(result);
+  }
+
+  /**
    * Handle the run_and_verify tool
    */
   private async handleRunAndVerify(args: any) {
@@ -3271,32 +3395,7 @@ class GodotServer {
 
     this.logDebug(`run_and_verify: ${this.godotPath} ${cmdArgs.join(' ')} (timeout ${timeoutMs}ms)`);
     const startTime = Date.now();
-    const run = await new Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; spawnError?: string }>(
-      (resolve) => {
-        const child = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
-        let stdout = '';
-        let stderr = '';
-        let timedOut = false;
-        const timer = setTimeout(() => {
-          timedOut = true;
-          child.kill('SIGKILL');
-        }, timeoutMs);
-        child.stdout?.on('data', (data: Buffer) => {
-          stdout += data.toString();
-        });
-        child.stderr?.on('data', (data: Buffer) => {
-          stderr += data.toString();
-        });
-        child.on('error', (err: Error) => {
-          clearTimeout(timer);
-          resolve({ stdout, stderr, exitCode: null, timedOut, spawnError: err.message });
-        });
-        child.on('close', (code: number | null) => {
-          clearTimeout(timer);
-          resolve({ stdout, stderr, exitCode: code, timedOut });
-        });
-      }
-    );
+    const run = await this.spawnGodotWithTimeout(cmdArgs, timeoutMs);
 
     if (run.spawnError) {
       return this.createErrorResponse(

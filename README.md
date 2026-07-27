@@ -14,6 +14,8 @@ signal tooling:
   statically scan for broken `res://` references and orphaned `.import` files
 - **World content**: read, set, fill, copy, and paste TileMap/TileMapLayer cells
 - **Audio**: load sounds/music into AudioStreamPlayer nodes with player settings
+- **3D assets**: run Godot's import pipeline headlessly, then place FBX/glTF models with
+  `instance_scene` the same way as any `.tscn` prefab
 - **Signals**: list, connect, disconnect, and test-emit signals, persisted into the scene file
 
 All new tools return structured JSON. Destructive operations (overwriting an existing script) require an
@@ -114,8 +116,16 @@ convention, where `root` is the scene root.
 | `batch_add_nodes` | Add many nodes in one load+save. Later entries can parent to earlier ones. `[x, y]` property values become `Vector2`/`Vector2i`/`Vector3`/`Color` where the property expects one; `res://` strings load resources. |
 | `set_node_properties` | Modify properties on an existing node (move a placed asset, toggle visibility, swap a resource) with the same value coercion as `batch_add_nodes`. |
 | `remove_node` | Remove a node and its subtree. Destructive: requires `confirm: true`. |
-| `instance_scene` | Place a `.tscn` prefab as a child inside a host scene (like dragging a scene into the editor dock); the instance keeps its link to the source scene. Optional properties (e.g. position) apply to the instance root. |
+| `instance_scene` | Place a packed scene as a child inside a host scene (like dragging a scene into the editor dock). Works for `.tscn` prefabs **and imported 3D models** (`.fbx`, `.gltf`/`.glb`, `.obj`) — Godot treats an imported model as a PackedScene, confirmed against a real imported `.gltf`. Run `run_import` first if the model was added outside the editor. The instance keeps its link to the source file, so reimporting the model updates every placement. Optional properties (e.g. position) apply to the instance root. |
 | `load_audio` | Load a sound/music file (wav/ogg/mp3) into an `AudioStreamPlayer`/`2D`/`3D` node's stream, with optional player properties (`volume_db`, `autoplay`, `bus`, ...). |
+
+### Importing assets
+
+| Tool | Description |
+|------|-------------|
+| `run_import` | Run Godot's import pipeline headless (`godot --headless --import`) and wait for it to finish. **Required before any asset copied into the project outside the editor** — 3D models, textures, audio — can be loaded, referenced, or instanced by other tools; they fail with a missing `.import` sidecar until this runs. Default timeout 120s (max 600s) since large asset batches take a while. |
+
+3D models specifically: `instance_scene` places a whole model (confirmed against a real imported `.gltf`); an individual mesh baked inside one can also be addressed as a sub-resource — `res://model.gltf::ArrayMesh_xxxxx` — and assigned via `set_node_properties` on a `MeshInstance3D`'s `mesh` property (also confirmed working). The exact sub-resource id isn't predictable in advance; read it off the model via `read_scene` first. Note this embeds a *copy* of the mesh into the target scene rather than keeping a live link back to the source file — reimporting the model won't update it. For anything that should stay live-linked, prefer `instance_scene` on the whole model.
 
 ### Verify loop
 
@@ -147,6 +157,11 @@ Region parameters are `[x, y, width, height]` in cell coordinates, capped at 163
 | `signal_disconnect` | Remove a persisted connection. |
 | `signal_emit` | Instantiate the scene (running `_ready`, with connections live) and emit a signal with optional args for testing. Handler prints/errors come back in the result. |
 
+**Not yet implemented (deliberately deferred):** NavigationRegion3D navmesh baking (revisit once real
+3D world geometry exists for monster pathing) and animation retargeting between separately-purchased
+Synty packs (fiddly by hand even in the editor; worth scripting only if the pattern repeats enough to
+justify it).
+
 ### Base tools (inherited from upstream)
 
 `launch_editor`, `run_project`, `get_debug_output`, `stop_project`, `get_godot_version`,
@@ -156,10 +171,11 @@ Region parameters are `[x, y, width, height]` in cell coordinates, capped at 163
 
 ## Typical dev loop
 
-1. `read_scene` / `read_script` — see what's actually there, don't guess
-2. `edit_script` / `write_script` / `batch_add_nodes` / tilemap tools — make the change
-3. `run_and_verify` — run headless, check classified errors
-4. `validate_project` — confirm no references broke
+1. `run_import` — needed once after copying in any new asset (models, textures, audio)
+2. `read_scene` / `read_script` — see what's actually there, don't guess
+3. `edit_script` / `write_script` / `batch_add_nodes` / `instance_scene` / tilemap tools — make the change
+4. `run_and_verify` — run headless, check classified errors
+5. `validate_project` — confirm no references broke
 
 ## Architecture
 
@@ -179,8 +195,10 @@ No temporary files are generated per operation, and the server never opens a net
 `npm test` runs an end-to-end suite ([tests/e2e.mjs](tests/e2e.mjs)) that builds a scratch Godot
 project in your temp directory, drives the real MCP server over stdio, and exercises every tool —
 including failure paths (overwrite refusal, region caps, invalid class names, broken-reference
-detection). Requires a local Godot 4.x install (`GODOT_PATH` or auto-detection) and a prior
-`npm run build`.
+detection). The 3D-import coverage generates a minimal self-contained glTF fixture (not a real
+purchased FBX) since Godot's model importer treats both the same way — there's no format-specific
+code path to diverge. Requires a local Godot 4.x install (`GODOT_PATH` or auto-detection) and a
+prior `npm run build`.
 
 ## Troubleshooting
 
