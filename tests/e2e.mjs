@@ -178,10 +178,14 @@ function rpc(method, params) {
   });
 }
 
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, skipped = 0;
 function check(name, cond, detail) {
   if (cond) { passed++; console.log(`PASS  ${name}`); }
   else { failed++; console.log(`FAIL  ${name}\n      ${detail}`); }
+}
+function skip(name, reason) {
+  skipped++;
+  console.log(`SKIP  ${name}\n      ${reason}`);
 }
 
 async function callTool(name, args) {
@@ -199,11 +203,11 @@ server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initi
 
 const toolsResp = await rpc('tools/list', {});
 const toolNames = toolsResp.result.tools.map((t) => t.name);
-check('tools/list has 35 tools', toolNames.length === 35, `got ${toolNames.length}: ${toolNames.join(',')}`);
+check('tools/list has 36 tools', toolNames.length === 36, `got ${toolNames.length}: ${toolNames.join(',')}`);
 for (const t of ['read_scene', 'read_script', 'write_script', 'edit_script', 'run_and_verify', 'validate_project',
   'tilemap_read', 'tilemap_set_cells', 'tilemap_fill_rect', 'tilemap_copy', 'tilemap_paste', 'batch_add_nodes',
   'signal_list', 'signal_connect', 'signal_disconnect', 'signal_emit',
-  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio', 'run_import']) {
+  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio', 'run_import', 'capture_screenshot']) {
   check(`tool registered: ${t}`, toolNames.includes(t), '');
 }
 
@@ -216,6 +220,25 @@ r = await callTool('instance_scene', { projectPath: PROJ, scenePath: 'scenes/mai
 // passes spuriously, this instance would still fail without a working import pass.
 check('run_import unblocks model loading (sanity)', !r.isError, r.text.slice(0, 300));
 await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/PreImportCheck', confirm: true });
+
+// ---- capture_screenshot ----
+// Needs a real GPU-rendered window (positioned off-screen) - --headless can't
+// render at all (dummy driver only). A CI runner with no GUI/WindowServer
+// session will fail here for that reason alone, not a code bug, so that
+// specific failure is a skip rather than a hard failure.
+r = await callTool('capture_screenshot', { projectPath: PROJ, quitAfterFrames: 5, timeoutMs: 30000 });
+if (r.isError && /GUI session|no frames were captured/i.test(r.text)) {
+  skip('capture_screenshot', 'no GUI/display session available in this environment (expected in headless CI)');
+} else {
+  check('capture_screenshot', !r.isError && r.json?.framesRendered === 5 && typeof r.json?.base64 === 'string' && r.json.base64.length > 0, r.text.slice(0, 400));
+  const fs = await import('fs');
+  check('capture_screenshot pngPath exists on disk', !r.isError && r.json?.pngPath && fs.existsSync(r.json.pngPath), String(r.json?.pngPath));
+
+  const explicitOut = join(PROJ, '..', 'explicit_screenshot.png');
+  r = await callTool('capture_screenshot', { projectPath: PROJ, quitAfterFrames: 3, outputPath: explicitOut, timeoutMs: 30000 });
+  check('capture_screenshot honors outputPath', !r.isError && r.json?.pngPath === explicitOut && fs.existsSync(explicitOut), r.text.slice(0, 300));
+  fs.rmSync(explicitOut, { force: true });
+}
 
 // ---- base tools still work ----
 r = await callTool('get_godot_version', {});
@@ -498,6 +521,6 @@ check('validate_project finds broken preload', r.json?.brokenScriptLoads?.some((
 check('validate_project finds orphaned import', r.json?.orphanedImports?.includes('scenes/ghost.png.import'), r.text.slice(0, 500));
 check('validate_project ok=false', r.json?.ok === false, r.text.slice(0, 200));
 
-console.log(`\n${passed} passed, ${failed} failed`);
+console.log(`\n${passed} passed, ${failed} failed${skipped > 0 ? `, ${skipped} skipped` : ''}`);
 server.kill();
 process.exit(failed > 0 ? 1 : 0);

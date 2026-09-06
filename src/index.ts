@@ -9,9 +9,10 @@
 
 import { fileURLToPath } from 'url';
 import { join, dirname, basename, normalize } from 'path';
-import { existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, statSync } from 'fs';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
+import { tmpdir } from 'os';
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -1051,6 +1052,36 @@ class GodotServer {
           },
         },
         {
+          name: 'capture_screenshot',
+          description: 'Render the project (or one scene) for a few frames and return the last frame as a PNG. NOTE: this cannot run under --headless - Godot\'s headless mode uses a dummy render driver with no real GPU work (confirmed: it crashes on frame capture). This tool instead runs with a real renderer, positioned far off-screen to avoid disrupting the desktop; it needs a logged-in GUI session on the host machine and will not work over a headless SSH-only connection. No ffmpeg dependency - Godot writes numbered PNG frames directly when given a .png path.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              scene: {
+                type: 'string',
+                description: 'Optional: specific scene to capture instead of the main scene',
+              },
+              quitAfterFrames: {
+                type: 'number',
+                description: 'Frames to render before capturing (default 30). Higher values let animations/physics settle before the shot.',
+              },
+              outputPath: {
+                type: 'string',
+                description: 'Optional: absolute filesystem path to save the PNG to (NOT res://-relative - this is a dev-tool artifact, not a project asset). Defaults to a temp file if omitted.',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'How long to wait for the capture before giving up (default 30000, max 120000)',
+              },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
           name: 'run_and_verify',
           description: 'Run the project (or one scene) headless, capture output until exit or timeout, and return classified errors/warnings/prints instead of a raw log. Timing out is normal for games with no quit condition. Optionally returns the runtime scene tree.',
           inputSchema: {
@@ -1606,6 +1637,8 @@ class GodotServer {
           return await this.handleLoadAudio(request.params.arguments);
         case 'run_import':
           return await this.handleRunImport(request.params.arguments);
+        case 'capture_screenshot':
+          return await this.handleCaptureScreenshot(request.params.arguments);
         default:
           throw new McpError(
             ErrorCode.MethodNotFound,
@@ -3351,6 +3384,159 @@ class GodotServer {
       result.timeoutNote = 'Import did not finish within timeoutMs. Re-run with a larger timeoutMs, or split the asset batch and import in smaller groups.';
     }
 
+    return this.createJsonResponse(result);
+  }
+
+  /**
+   * Handle the capture_screenshot tool
+   */
+  private async handleCaptureScreenshot(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (args.scene && !this.validatePath(args.scene)) {
+      return this.createErrorResponse(
+        'Invalid scene path',
+        ['Provide a valid path without ".." or other potentially unsafe characters']
+      );
+    }
+    if (args.outputPath && !this.validatePath(args.outputPath)) {
+      return this.createErrorResponse(
+        'Invalid outputPath',
+        ['Provide a valid path without ".." or other potentially unsafe characters']
+      );
+    }
+
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) {
+        return this.createErrorResponse(
+          'Could not find a valid Godot executable path',
+          [
+            'Ensure Godot is installed correctly',
+            'Set GODOT_PATH environment variable to specify the correct path',
+          ]
+        );
+      }
+    }
+
+    const quitAfterFrames = Math.min(Math.max(Number(args.quitAfterFrames) || 30, 1), 600);
+    const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 30000, 5000), 120000);
+
+    // --headless cannot render at all: it forces --display-driver headless,
+    // which only supports the "dummy" rendering driver (no real GPU work) -
+    // confirmed by testing, it crashes on frame capture with a null texture.
+    // So this runs with a real renderer, positioned far off-screen instead.
+    const tmpBase = `godot-mcp-capture-${Date.now()}-${process.pid}`;
+    const tmpMoviePath = join(tmpdir(), `${tmpBase}.png`);
+    const cmdArgs = [
+      '--path', args.projectPath,
+      '--windowed',
+      '--position', '-10000,-10000',
+      '--write-movie', tmpMoviePath,
+      '--quit-after', String(quitAfterFrames),
+    ];
+    if (args.scene) {
+      cmdArgs.push(args.scene);
+    }
+
+    this.logDebug(`capture_screenshot: ${this.godotPath} ${cmdArgs.join(' ')} (timeout ${timeoutMs}ms)`);
+    const startTime = Date.now();
+    const run = await this.spawnGodotWithTimeout(cmdArgs, timeoutMs);
+
+    // Frames land next to tmpMoviePath as "<tmpBase>########.png" (8-digit,
+    // zero-padded, no separator); an audio sidecar "<tmpBase>.wav" is written
+    // too, even for a silent scene. Find frames via readdir, not a shell glob,
+    // since tmpBase already ends in digits (the pid) and could collide with a
+    // naive pattern.
+    const tmpDir = tmpdir();
+    const frameRegex = new RegExp(`^${tmpBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d{8})\\.png$`);
+    let frameFiles: Array<{ file: string; index: number }> = [];
+    try {
+      frameFiles = readdirSync(tmpDir)
+        .map((f) => {
+          const match = f.match(frameRegex);
+          return match ? { file: f, index: parseInt(match[1], 10) } : null;
+        })
+        .filter((f): f is { file: string; index: number } => f !== null);
+    } catch {
+      // readdir failure surfaces below as "no frames were captured"
+    }
+
+    const cleanup = (keepFile?: string) => {
+      for (const { file } of frameFiles) {
+        if (file !== keepFile) {
+          try { unlinkSync(join(tmpDir, file)); } catch { /* best-effort cleanup */ }
+        }
+      }
+      try { unlinkSync(join(tmpDir, `${tmpBase}.wav`)); } catch { /* sidecar may not exist */ }
+    };
+
+    if (run.spawnError) {
+      cleanup();
+      return this.createErrorResponse(
+        `Failed to run Godot for screenshot capture: ${run.spawnError}`,
+        ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
+      );
+    }
+
+    const { errors, warnings } = this.classifyGodotOutput(run.stdout, run.stderr);
+
+    if (frameFiles.length === 0) {
+      cleanup();
+      return this.createErrorResponse(
+        'No frames were captured. This usually means the real renderer could not start.',
+        [
+          'capture_screenshot needs a real (non-headless) rendering context - it will not work over a headless SSH-only connection with no GUI session',
+          errors.length > 0 ? `Godot reported: ${errors.map((e) => e.message).join('; ')}` : 'Run with DEBUG=true for more detail',
+          run.timedOut ? `Capture timed out after ${timeoutMs}ms - try a larger timeoutMs` : 'Check that the scene/project loads correctly with run_and_verify first',
+        ]
+      );
+    }
+
+    frameFiles.sort((a, b) => a.index - b.index);
+    const lastFrame = frameFiles[frameFiles.length - 1].file;
+    const lastFramePath = join(tmpDir, lastFrame);
+
+    let finalPath = lastFramePath;
+    if (args.outputPath) {
+      finalPath = args.outputPath;
+      try {
+        mkdirSync(dirname(finalPath), { recursive: true });
+        copyFileSync(lastFramePath, finalPath);
+      } catch (error: any) {
+        cleanup();
+        return this.createErrorResponse(
+          `Captured the frame but failed to save it to outputPath: ${error?.message || 'Unknown error'}`,
+          ['Check that the outputPath directory is writable']
+        );
+      }
+    }
+
+    const result: any = {
+      pngPath: finalPath,
+      framesRendered: frameFiles.length,
+      durationMs: Date.now() - startTime,
+    };
+    if (warnings.length > 0) {
+      result.warnings = warnings;
+    }
+
+    try {
+      const stat = statSync(finalPath);
+      const maxInlineBytes = 8 * 1024 * 1024;
+      if (stat.size <= maxInlineBytes) {
+        result.base64 = readFileSync(finalPath).toString('base64');
+      } else {
+        result.base64Note = `PNG is ${stat.size} bytes, over the ${maxInlineBytes}-byte inline limit; read it from pngPath instead`;
+      }
+    } catch (error: any) {
+      result.base64Note = `Frame was captured but could not be read for base64 encoding: ${error?.message || 'Unknown error'}`;
+    }
+
+    cleanup(args.outputPath ? undefined : lastFrame);
     return this.createJsonResponse(result);
   }
 

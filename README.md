@@ -16,6 +16,8 @@ signal tooling:
 - **Audio**: load sounds/music into AudioStreamPlayer nodes with player settings
 - **3D assets**: run Godot's import pipeline headlessly, then place FBX/glTF models with
   `instance_scene` the same way as any `.tscn` prefab
+- **Screenshots**: render a scene for a few frames and get back the last frame as a PNG — the
+  one capability that genuinely can't run under `--headless` (see below)
 - **Signals**: list, connect, disconnect, and test-emit signals, persisted into the scene file
 
 All new tools return structured JSON. Destructive operations (overwriting an existing script) require an
@@ -26,6 +28,9 @@ explicit confirmation parameter. Transport is stdio only — no network port, lo
 - [Godot Engine](https://godotengine.org/download) 4.x installed (TileMapLayer tools need 4.3+; UID tools need 4.4+)
 - Node.js (>=18.0.0) and npm
 - An AI agent that supports MCP
+- For `capture_screenshot` only: a logged-in GUI session on the host (it needs a real renderer,
+  not just Godot itself — see that tool's entry below). Every other tool works over a headless
+  SSH-only connection.
 
 ## Setup
 
@@ -132,6 +137,7 @@ convention, where `root` is the scene root.
 | Tool | Description |
 |------|-------------|
 | `run_and_verify` | Run the project (or one scene) headless until exit or `timeoutMs` (default 15s). Returns exit code, classified `errors` / `warnings` (with `at:` source locations attached) and `prints`, instead of a raw dump. Exit-leak reports caused by the forced quit (e.g. an autoplaying music stream) are listed separately as `shutdownNotes`, not errors. `quitAfterFrames` maps to Godot's `--quit-after`. `includeSceneTree: true` also returns the runtime node tree (instanced sub-scenes expanded, `_ready` executed). Timing out is normal for a game with no quit condition. |
+| `capture_screenshot` | Render the project (or one scene) for `quitAfterFrames` frames (default 30) and return the last frame as a PNG, inline as base64 (up to 8MB) plus a file path. **Cannot run under `--headless`** — Godot's headless mode uses a dummy render driver with no real GPU work (confirmed: it crashes on frame capture). Runs with a real renderer instead, windowed and positioned far off-screen (`--position -10000,-10000`) to avoid disrupting the desktop. Needs a logged-in GUI session on the host; will not work over a headless SSH-only connection. Writes a numbered PNG sequence directly via `--write-movie <path>.png` — **no ffmpeg dependency**. `outputPath`, if given, is an absolute filesystem path (not `res://`-relative — this is a dev-tool artifact, not a project asset); omit it to get a temp file. |
 | `validate_project` | Static scan: missing `ext_resource` paths in `.tscn`/`.tres`, broken `preload()`/`load()` literals in `.gd` files, dead `res://` references in `project.godot`, and orphaned `.import` files. |
 
 ### Tilemap tools
@@ -198,7 +204,9 @@ including failure paths (overwrite refusal, region caps, invalid class names, br
 detection). The 3D-import coverage generates a minimal self-contained glTF fixture (not a real
 purchased FBX) since Godot's model importer treats both the same way — there's no format-specific
 code path to diverge. Requires a local Godot 4.x install (`GODOT_PATH` or auto-detection) and a
-prior `npm run build`.
+prior `npm run build`. The `capture_screenshot` checks report `SKIP` rather than `FAIL` when run
+in an environment with no GUI/display session (e.g. headless CI) — that's an environment
+limitation, not a code regression.
 
 ## Troubleshooting
 
