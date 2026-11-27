@@ -25,7 +25,8 @@ explicit confirmation parameter. Transport is stdio only — no network port, lo
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) 4.x installed (TileMapLayer tools need 4.3+; UID tools need 4.4+)
+- [Godot Engine](https://godotengine.org/download) 4.x installed (TileMapLayer tools need 4.3+; UID tools need 4.4+).
+  The full e2e suite is verified against **4.7** and **4.7.2**; the server has no upper version bound
 - Node.js (>=18.0.0) and npm
 - An AI agent that supports MCP
 - For `capture_screenshot` only: a logged-in GUI session on the host (it needs a real renderer,
