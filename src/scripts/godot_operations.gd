@@ -103,6 +103,10 @@ func _init():
             instance_scene(params)
         "load_audio":
             load_audio(params)
+        "read_import_options":
+            read_import_options(params)
+        "set_import_options":
+            set_import_options(params)
         _:
             log_error("Unknown operation: " + operation)
             quit(1)
@@ -1999,4 +2003,329 @@ func load_audio(params):
         "stream_class": stream.get_class(),
         "changed": prop_result.changed,
         "errors": prop_result.errors
+    })
+
+# --- Import options (.import sidecar files) ---
+#
+# A .import file is ConfigFile-style text, but ConfigFile cannot be used to edit
+# it: loading drops null-valued keys (e.g. nodes/root_script=null), so saving
+# would silently rewrite the file. Instead the text is scanned for [params]
+# entries (including multi-line dictionaries) and only the entries being
+# changed are replaced; every other byte is left alone. Values are parsed with
+# str_to_var and written with var_to_str, which reproduces Godot's own lines.
+#
+# JSON <-> Variant mapping: JSON-native values map directly; other Variant
+# types use {"$var": "<variant text>"}; values Godot can't parse standalone
+# (anything containing Object(...), e.g. a BoneMap) read back as
+# {"$raw": "<text>"} and can be written back verbatim the same way.
+
+const IMPORT_OPAQUE_TOKENS = ["Object(", "ExtResource(", "SubResource(", "Resource("]
+
+func import_sidecar_path(file_path):
+    var p = normalize_res_path(str(file_path))
+    if p.ends_with(".import"):
+        p = p.substr(0, p.length() - 7)
+    return p + ".import"
+
+# Advance the bracket/string state across one chunk of text. state is a
+# Dictionary so the caller sees the mutation.
+func scan_import_text(text, state):
+    var i = 0
+    while i < text.length():
+        var c = text[i]
+        if state.in_str:
+            if c == "\\":
+                i += 1
+            elif c == "\"":
+                state.in_str = false
+        elif c == "\"":
+            state.in_str = true
+        elif c == "[" or c == "{" or c == "(":
+            state.depth += 1
+        elif c == "]" or c == "}" or c == ")":
+            state.depth -= 1
+        i += 1
+
+# Find the "=" separating key from value, ignoring any inside a quoted key
+func find_import_eq(line):
+    var in_q = false
+    for i in range(line.length()):
+        var c = line[i]
+        if c == "\"":
+            in_q = not in_q
+        elif c == "=" and not in_q:
+            return i
+    return -1
+
+# Returns {"lines": Array, "entries": [{section, key, key_text, start, end, raw}]}
+func scan_import_entries(text):
+    var lines = Array(text.split("\n"))
+    var entries = []
+    var section = ""
+    var state = {"depth": 0, "in_str": false}
+    var pending = null
+    for i in range(lines.size()):
+        var line = lines[i]
+        if pending != null:
+            pending.value_lines.append(line)
+            scan_import_text(line, state)
+            pending.end = i
+            if state.depth <= 0 and not state.in_str:
+                entries.append(pending)
+                pending = null
+            continue
+        var stripped = line.strip_edges()
+        if stripped == "" or stripped.begins_with(";"):
+            continue
+        if stripped.begins_with("[") and stripped.ends_with("]") and find_import_eq(stripped) == -1:
+            section = stripped.substr(1, stripped.length() - 2)
+            continue
+        var eq = find_import_eq(line)
+        if eq == -1:
+            continue
+        var key_text = line.substr(0, eq)
+        var key = key_text.strip_edges()
+        if key.begins_with("\"") and key.ends_with("\"") and key.length() >= 2:
+            key = key.substr(1, key.length() - 2)
+        state = {"depth": 0, "in_str": false}
+        var value_part = line.substr(eq + 1)
+        scan_import_text(value_part, state)
+        var entry = {"section": section, "key": key, "key_text": key_text, "start": i, "end": i, "value_lines": [value_part]}
+        if state.depth <= 0 and not state.in_str:
+            entries.append(entry)
+        else:
+            pending = entry
+    for e in entries:
+        e["raw"] = "\n".join(e.value_lines).strip_edges()
+        e.erase("value_lines")
+    return {"lines": lines, "entries": entries}
+
+func import_raw_is_opaque(raw):
+    for token in IMPORT_OPAQUE_TOKENS:
+        if raw.contains(token):
+            return true
+    return false
+
+# Parse an entry's raw text. Returns {"opaque": bool, "value": Variant}
+func parse_import_raw(raw):
+    if import_raw_is_opaque(raw):
+        return {"opaque": true, "value": null}
+    var v = str_to_var(raw)
+    if v == null and raw != "null":
+        return {"opaque": true, "value": null}
+    return {"opaque": false, "value": v}
+
+func import_value_to_json(v):
+    match typeof(v):
+        TYPE_NIL, TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING:
+            return v
+        TYPE_DICTIONARY:
+            var d = {}
+            for k in v:
+                d[str(k)] = import_value_to_json(v[k])
+            return d
+        TYPE_ARRAY:
+            var a = []
+            for item in v:
+                a.append(import_value_to_json(item))
+            return a
+        _:
+            return {"$var": var_to_str(v)}
+
+func import_entry_to_json(parsed, raw):
+    if parsed.opaque:
+        return {"$raw": raw}
+    return import_value_to_json(parsed.value)
+
+func is_tagged_import_value(v, tag):
+    return typeof(v) == TYPE_DICTIONARY and v.size() == 1 and v.has(tag)
+
+# Convert a JSON value to a Variant, guided by the existing value's type.
+# Returns {"ok": bool, "value": Variant, "error": String}
+func json_to_import_value(v, existing, has_existing, where):
+    if is_tagged_import_value(v, "$var"):
+        var text = str(v["$var"])
+        var parsed = str_to_var(text)
+        if parsed == null and text.strip_edges() != "null":
+            return {"ok": false, "error": where + ": cannot parse $var text: " + text}
+        return {"ok": true, "value": parsed}
+    if typeof(v) == TYPE_DICTIONARY and v.size() == 1 and v.has("$raw"):
+        return {"ok": false, "error": where + ": $raw is only supported for a whole top-level option"}
+    match typeof(v):
+        TYPE_FLOAT:
+            if has_existing and typeof(existing) == TYPE_INT:
+                if v != floor(v):
+                    return {"ok": false, "error": where + ": option is an integer but got " + str(v)}
+                return {"ok": true, "value": int(v)}
+            if has_existing and typeof(existing) == TYPE_FLOAT:
+                return {"ok": true, "value": float(v)}
+            # No type to go on: JSON can't tell 2 from 2.0, so whole numbers become ints
+            # (use {"$var": "2.0"} to force a float)
+            if v == floor(v) and abs(v) < 9007199254740992.0:
+                return {"ok": true, "value": int(v)}
+            return {"ok": true, "value": v}
+        TYPE_ARRAY:
+            if has_existing:
+                var nums = true
+                for item in v:
+                    if typeof(item) != TYPE_FLOAT:
+                        nums = false
+                if nums:
+                    match typeof(existing):
+                        TYPE_VECTOR2:
+                            if v.size() == 2:
+                                return {"ok": true, "value": Vector2(v[0], v[1])}
+                        TYPE_VECTOR2I:
+                            if v.size() == 2:
+                                return {"ok": true, "value": Vector2i(int(v[0]), int(v[1]))}
+                        TYPE_VECTOR3:
+                            if v.size() == 3:
+                                return {"ok": true, "value": Vector3(v[0], v[1], v[2])}
+                        TYPE_VECTOR3I:
+                            if v.size() == 3:
+                                return {"ok": true, "value": Vector3i(int(v[0]), int(v[1]), int(v[2]))}
+                        TYPE_COLOR:
+                            if v.size() >= 3:
+                                var alpha = 1.0
+                                if v.size() > 3:
+                                    alpha = v[3]
+                                return {"ok": true, "value": Color(v[0], v[1], v[2], alpha)}
+            var arr = []
+            for i in range(v.size()):
+                var r = json_to_import_value(v[i], null, false, where + "[" + str(i) + "]")
+                if not r.ok:
+                    return r
+                arr.append(r.value)
+            return {"ok": true, "value": arr}
+        TYPE_DICTIONARY:
+            var base = {}
+            if has_existing and typeof(existing) == TYPE_DICTIONARY:
+                base = existing.duplicate(true)
+            return merge_import_dict(base, v, where)
+        TYPE_STRING:
+            if has_existing and typeof(existing) == TYPE_STRING_NAME:
+                return {"ok": true, "value": StringName(v)}
+            return {"ok": true, "value": v}
+        _:
+            return {"ok": true, "value": v}
+
+# Deep-merge incoming into base: dictionaries merge, everything else replaces,
+# and {"$delete": true} removes a key
+func merge_import_dict(base, incoming, where):
+    for k in incoming:
+        var item = incoming[k]
+        var here = where + "." + str(k)
+        if is_tagged_import_value(item, "$delete"):
+            base.erase(k)
+            continue
+        var has_existing = base.has(k)
+        var r = json_to_import_value(item, base[k] if has_existing else null, has_existing, here)
+        if not r.ok:
+            return r
+        base[k] = r.value
+    return {"ok": true, "value": base}
+
+func load_import_sidecar(file_path):
+    var path = import_sidecar_path(file_path)
+    if not FileAccess.file_exists(path):
+        fail_op("No .import file for " + normalize_res_path(str(file_path)) + ". Run run_import first (or this file type is not imported).")
+        return null
+    var text = FileAccess.get_file_as_string(path)
+    var scan = scan_import_entries(text)
+    scan["path"] = path
+    scan["text"] = text
+    return scan
+
+# Read a file's import settings from its .import sidecar
+func read_import_options(params):
+    var scan = load_import_sidecar(params.file_path)
+    if scan == null:
+        return
+    var options = {}
+    for e in scan.entries:
+        if e.section == "params":
+            options[e.key] = import_entry_to_json(parse_import_raw(e.raw), e.raw)
+    var cf = ConfigFile.new()
+    cf.load(scan.path)
+    output_result({
+        "success": true,
+        "import_file": scan.path,
+        "source_file": cf.get_value("deps", "source_file", ""),
+        "importer": cf.get_value("remap", "importer", ""),
+        "type": cf.get_value("remap", "type", ""),
+        "uid": cf.get_value("remap", "uid", ""),
+        "option_count": options.size(),
+        "options": options
+    })
+
+# Change import settings in a file's .import sidecar. Takes effect on the next
+# import pass (run_import). Only [params] entries named in options are touched.
+func set_import_options(params):
+    var scan = load_import_sidecar(params.file_path)
+    if scan == null:
+        return
+    var options = JSON.parse_string(str(params.get("options_json", "")))
+    if typeof(options) != TYPE_DICTIONARY or options.size() == 0:
+        fail_op("options must be a non-empty object")
+        return
+    var by_key = {}
+    for e in scan.entries:
+        if e.section == "params":
+            by_key[e.key] = e
+    var unknown = []
+    for key in options:
+        if not by_key.has(key):
+            unknown.append(str(key))
+    if unknown.size() > 0:
+        fail_op("Unknown import option(s): " + ", ".join(unknown) + ". Valid options for this file: " + ", ".join(by_key.keys()))
+        return
+    var edits = []
+    var changed = {}
+    var unchanged = []
+    for key in options:
+        var e = by_key[key]
+        var parsed = parse_import_raw(e.raw)
+        var incoming = options[key]
+        var new_text = ""
+        var after_json = null
+        if is_tagged_import_value(incoming, "$raw"):
+            new_text = str(incoming["$raw"]).strip_edges()
+            var check = {"depth": 0, "in_str": false}
+            scan_import_text(new_text, check)
+            if check.depth != 0 or check.in_str or new_text == "":
+                fail_op("Option '" + key + "': $raw text has unbalanced brackets/quotes or is empty")
+                return
+            after_json = {"$raw": new_text}
+        else:
+            if parsed.opaque and typeof(incoming) == TYPE_DICTIONARY and not is_tagged_import_value(incoming, "$var"):
+                fail_op("Option '" + key + "' contains Object(...) data that can't be partially edited. Replace it whole with {\"$raw\": \"<variant text>\"} (copy the text from read_import_options or a hand-configured .import).")
+                return
+            var r = json_to_import_value(incoming, parsed.value, not parsed.opaque, key)
+            if not r.ok:
+                fail_op(r.error)
+                return
+            new_text = var_to_str(r.value)
+            after_json = import_value_to_json(r.value)
+        if new_text == e.raw:
+            unchanged.append(str(key))
+            continue
+        changed[key] = {"before": import_entry_to_json(parsed, e.raw), "after": after_json}
+        edits.append({"start": e.start, "end": e.end, "text": e.key_text + "=" + new_text})
+    if edits.size() > 0:
+        edits.sort_custom(func(a, b): return a.start > b.start)
+        var lines = scan.lines
+        for edit in edits:
+            lines = lines.slice(0, edit.start) + Array(edit.text.split("\n")) + lines.slice(edit.end + 1)
+        var f = FileAccess.open(scan.path, FileAccess.WRITE)
+        if f == null:
+            fail_op("Failed to open " + scan.path + " for writing: error " + str(FileAccess.get_open_error()))
+            return
+        f.store_string("\n".join(lines))
+        f.close()
+    output_result({
+        "success": true,
+        "import_file": scan.path,
+        "changed": changed,
+        "unchanged": unchanged,
+        "note": "Run run_import to reimport with the new settings." if edits.size() > 0 else "No changes: every option already had that value."
     })

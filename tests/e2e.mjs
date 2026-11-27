@@ -143,6 +143,7 @@ function makeGltf() {
 }
 mkdirSync(`${PROJ}/models`, { recursive: true });
 writeFileSync(`${PROJ}/models/character.gltf`, makeGltf());
+writeFileSync(`${PROJ}/models/prop.gltf`, makeGltf()); // isolated copy for import-option tests
 
 const server = spawn('node', [join(REPO, 'build', 'index.js')], {
   env: { ...process.env },
@@ -203,11 +204,11 @@ server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initi
 
 const toolsResp = await rpc('tools/list', {});
 const toolNames = toolsResp.result.tools.map((t) => t.name);
-check('tools/list has 36 tools', toolNames.length === 36, `got ${toolNames.length}: ${toolNames.join(',')}`);
+check('tools/list has 38 tools', toolNames.length === 38, `got ${toolNames.length}: ${toolNames.join(',')}`);
 for (const t of ['read_scene', 'read_script', 'write_script', 'edit_script', 'run_and_verify', 'validate_project',
   'tilemap_read', 'tilemap_set_cells', 'tilemap_fill_rect', 'tilemap_copy', 'tilemap_paste', 'batch_add_nodes',
   'signal_list', 'signal_connect', 'signal_disconnect', 'signal_emit',
-  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio', 'run_import', 'capture_screenshot']) {
+  'set_node_properties', 'remove_node', 'instance_scene', 'load_audio', 'run_import', 'capture_screenshot', 'read_import_options', 'set_import_options']) {
   check(`tool registered: ${t}`, toolNames.includes(t), '');
 }
 
@@ -434,6 +435,71 @@ const detached = r.json?.root?.children?.find((c) => c.name === 'DetachedMesh');
 check('sub-resource mesh gets embedded in host scene, not live-linked', detached?.properties?.mesh?.startsWith('res://scenes/main.tscn::'), String(detached?.properties?.mesh));
 
 await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/DetachedMesh', confirm: true });
+
+// ---- import options (.import sidecar editing) ----
+// Uses an isolated copy of the model so reimporting with changed settings cannot
+// disturb the tests above that share models/character.gltf.
+const fsx = await import('fs');
+const propImport = `${PROJ}/models/prop.gltf.import`;
+r = await callTool('read_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf' });
+check('read_import_options', !r.isError && r.json?.importer === 'scene' && r.json?.type === 'PackedScene' && r.json?.option_count > 20, r.text.slice(0, 300));
+check('read_import_options preserves null-valued options', r.json?.options && 'nodes/root_script' in r.json.options && r.json.options['nodes/root_script'] === null, JSON.stringify(r.json?.options?.['nodes/root_script']));
+check('read_import_options returns typed values', r.json?.options?.['nodes/root_scale'] === 1 && r.json?.options?.['animation/fps'] === 30 && r.json?.options?.['animation/import'] === true, JSON.stringify([r.json?.options?.['nodes/root_scale'], r.json?.options?.['animation/fps']]));
+check('read_import_options accepts a trailing .import', !(await callTool('read_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf.import' })).isError, '');
+
+const importBefore = fsx.readFileSync(propImport, 'utf8');
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'nodes/root_scale': 2, 'animation/fps': 24 } });
+check('set_import_options reports before/after', !r.isError && r.json?.changed?.['nodes/root_scale']?.before === 1 && r.json?.changed?.['nodes/root_scale']?.after === 2 && r.json?.changed?.['animation/fps']?.after === 24, r.text.slice(0, 400));
+
+const importAfter = fsx.readFileSync(propImport, 'utf8');
+const diffLines = importBefore.split('\n').map((l, i) => [l, importAfter.split('\n')[i]]).filter(([x, y]) => x !== y);
+check('set_import_options changes only the edited lines (rest of file byte-identical)',
+  importBefore.split('\n').length === importAfter.split('\n').length && diffLines.length === 2, JSON.stringify(diffLines));
+check('set_import_options keeps float options float and int options int', importAfter.includes('nodes/root_scale=2.0') && importAfter.includes('animation/fps=24\n'), importAfter.split('\n').filter((l) => /root_scale|animation\/fps/.test(l)).join(' | '));
+check('set_import_options leaves null-valued options in place', importAfter.includes('nodes/root_script=null'), '');
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'nodes/root_scale': 2 } });
+check('set_import_options is a no-op when the value is already set', !r.isError && Object.keys(r.json?.changed ?? {}).length === 0 && r.json?.unchanged?.includes('nodes/root_scale'), r.text.slice(0, 300));
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'nodes/root_scalee': 2 } });
+check('set_import_options rejects unknown option names (and lists valid ones)', r.isError && r.text.includes('Unknown import option') && r.text.includes('nodes/root_scale'), r.text.slice(0, 200));
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'animation/fps': 24.5 } });
+check('set_import_options rejects a fractional value for an integer option', r.isError && r.text.includes('integer'), r.text.slice(0, 200));
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'meshes/lightmap_texel_size': { $var: '0.5' } } });
+check('set_import_options accepts {"$var": ...}', !r.isError && r.json?.changed?.['meshes/lightmap_texel_size']?.after === 0.5, r.text.slice(0, 300));
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { 'nodes/root_name': { $raw: '"Broken' } } });
+check('set_import_options rejects unbalanced $raw text', r.isError && r.text.includes('unbalanced'), r.text.slice(0, 200));
+
+// nested dictionary merge; option keys with capitals/colons must survive the server's key normalizer
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { _subresources: { nodes: { 'PATH:Body': { 'generate/physics': true } } } } });
+check('set_import_options writes nested _subresources keys intact', !r.isError, r.text.slice(0, 300));
+r = await callTool('read_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf' });
+check('nested option reads back exactly', r.json?.options?._subresources?.nodes?.['PATH:Body']?.['generate/physics'] === true, JSON.stringify(r.json?.options?._subresources));
+
+// the settings must actually reach the importer: generate/physics adds a StaticBody3D under Body
+r = await callTool('run_import', { projectPath: PROJ, timeoutMs: 60000 });
+check('run_import after editing import options', !r.isError && r.json?.exitCode === 0 && r.json?.errorCount === 0, r.text.slice(0, 300));
+r = await callTool('read_scene', { projectPath: PROJ, scenePath: 'models/prop.gltf' });
+const propBody = r.json?.root?.children?.find((c) => c.name === 'Body');
+check('edited import options take effect on reimport (generate/physics -> StaticBody3D)', propBody?.children?.some((c) => c.type === 'StaticBody3D'), JSON.stringify(propBody));
+
+// deep merge keeps siblings; $delete removes a nested key
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { _subresources: { nodes: { 'PATH:Other': { 'generate/physics': true } } } } });
+r = await callTool('read_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf' });
+check('dictionary options deep-merge instead of replacing', r.json?.options?._subresources?.nodes?.['PATH:Body'] && r.json?.options?._subresources?.nodes?.['PATH:Other'], JSON.stringify(r.json?.options?._subresources));
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: { _subresources: { nodes: { 'PATH:Other': { $delete: true }, 'PATH:Body': { $delete: true } } } } });
+r = await callTool('read_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf' });
+check('$delete removes nested keys', JSON.stringify(r.json?.options?._subresources?.nodes) === '{}', JSON.stringify(r.json?.options?._subresources));
+
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'scripts/player.gd', options: { x: 1 } });
+check('set_import_options on a file with no .import fails helpfully', r.isError && r.text.includes('run_import'), r.text.slice(0, 200));
+r = await callTool('read_import_options', { projectPath: PROJ, filePath: '../outside.png' });
+check('read_import_options rejects path traversal', r.isError, r.text.slice(0, 200));
+r = await callTool('set_import_options', { projectPath: PROJ, filePath: 'models/prop.gltf', options: {} });
+check('set_import_options rejects empty options', r.isError && r.text.includes('options'), r.text.slice(0, 200));
 
 // ---- Phase 4 ----
 r = await callTool('signal_list', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/Player' });

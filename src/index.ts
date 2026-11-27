@@ -1052,6 +1052,46 @@ class GodotServer {
           },
         },
         {
+          name: 'read_import_options',
+          description: 'Read a file\'s import settings from its .import sidecar (model scale/root type/animation import, texture compression, audio loop mode, ...). Returns every option with its current value. Values that are not plain JSON come back tagged: {"$var": "Vector2(1, 2)"} for other Godot types, {"$raw": "..."} for data Godot cannot parse standalone (e.g. a BoneMap Object(...)). The file must already have been imported once (run_import).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              filePath: {
+                type: 'string',
+                description: 'Source asset path relative to the project (e.g. "models/character.fbx"); a trailing ".import" is also accepted',
+              },
+            },
+            required: ['projectPath', 'filePath'],
+          },
+        },
+        {
+          name: 'set_import_options',
+          description: 'Change import settings in a file\'s .import sidecar; takes effect on the next run_import. Only the named options are touched - every other byte of the file is preserved. Unknown option names are rejected with the list of valid ones. Numbers are coerced to the option\'s existing type (int vs float). Dictionary options (e.g. _subresources) are deep-merged; {"$delete": true} removes a nested key. {"$var": "<Godot variant text>"} sets any Godot type; {"$raw": "<variant text>"} writes text verbatim, which is how to set options holding Object(...) data such as a retarget BoneMap. Returns before/after for every changed option.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: {
+                type: 'string',
+                description: 'Path to the Godot project directory',
+              },
+              filePath: {
+                type: 'string',
+                description: 'Source asset path relative to the project (e.g. "models/character.fbx")',
+              },
+              options: {
+                type: 'object',
+                description: 'Option name -> new value, using the exact keys from read_import_options (e.g. {"nodes/root_scale": 2.0, "animation/fps": 24})',
+              },
+            },
+            required: ['projectPath', 'filePath', 'options'],
+          },
+        },
+        {
           name: 'capture_screenshot',
           description: 'Render the project (or one scene) for a few frames and return the last frame as a PNG. NOTE: this cannot run under --headless - Godot\'s headless mode uses a dummy render driver with no real GPU work (confirmed: it crashes on frame capture). This tool instead runs with a real renderer, positioned far off-screen to avoid disrupting the desktop; it needs a logged-in GUI session on the host machine and will not work over a headless SSH-only connection. No ffmpeg dependency - Godot writes numbered PNG frames directly when given a .png path.',
           inputSchema: {
@@ -1639,6 +1679,10 @@ class GodotServer {
           return await this.handleRunImport(request.params.arguments);
         case 'capture_screenshot':
           return await this.handleCaptureScreenshot(request.params.arguments);
+        case 'read_import_options':
+          return await this.handleReadImportOptions(request.params.arguments);
+        case 'set_import_options':
+          return await this.handleSetImportOptions(request.params.arguments);
         default:
           throw new McpError(
             ErrorCode.MethodNotFound,
@@ -3538,6 +3582,77 @@ class GodotServer {
 
     cleanup(args.outputPath ? undefined : lastFrame);
     return this.createJsonResponse(result);
+  }
+
+  /**
+   * Shared checks for the import-option tools: valid project and path, and the
+   * .import sidecar must exist (a file is only editable once it has been imported)
+   */
+  private validateImportFileArgs(args: any): any | null {
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'filePath']);
+    if (invalid) {
+      return invalid;
+    }
+    const source = args.filePath.replace(/\.import$/, '');
+    const sidecar = this.resolveProjectFile(args.projectPath, `${source}.import`);
+    if (!existsSync(sidecar.abs)) {
+      return this.createErrorResponse(
+        `No .import file for ${args.filePath}`,
+        [
+          'Run run_import first so Godot generates the .import sidecar',
+          'Not every file type is imported (scripts, scenes, and resources are not)',
+        ]
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Handle the read_import_options tool
+   */
+  private async handleReadImportOptions(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateImportFileArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+    return await this.runStructuredOperation(
+      'read_import_options',
+      { filePath: args.filePath },
+      args.projectPath,
+      ['Run run_import first if the file was added outside the editor']
+    );
+  }
+
+  /**
+   * Handle the set_import_options tool
+   */
+  private async handleSetImportOptions(args: any) {
+    // Option names contain slashes, capitals and colons ("PATH:Skeleton3D") that the
+    // snake/camel key normalizer would corrupt, so options are captured untouched
+    // and handed to Godot as an opaque JSON string
+    const rawOptions = args?.options;
+    args = this.normalizeParameters(args);
+    const invalid = this.validateImportFileArgs(args);
+    if (invalid) {
+      return invalid;
+    }
+    if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)
+      || Object.keys(rawOptions).length === 0) {
+      return this.createErrorResponse(
+        'Missing or empty options parameter',
+        ['Pass options as an object, e.g. {"nodes/root_scale": 2.0}; use read_import_options to see valid names']
+      );
+    }
+    return await this.runStructuredOperation(
+      'set_import_options',
+      { filePath: args.filePath, optionsJson: JSON.stringify(rawOptions) },
+      args.projectPath,
+      [
+        'Use read_import_options to see the valid option names and their current values',
+        'Options holding Object(...) data must be replaced whole with {"$raw": "..."}',
+      ]
+    );
   }
 
   /**

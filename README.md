@@ -14,7 +14,8 @@ signal tooling:
   statically scan for broken `res://` references and orphaned `.import` files
 - **World content**: read, set, fill, copy, and paste TileMap/TileMapLayer cells
 - **Audio**: load sounds/music into AudioStreamPlayer nodes with player settings
-- **3D assets**: run Godot's import pipeline headlessly, then place FBX/glTF models with
+- **3D assets**: run Godot's import pipeline headlessly, tune per-file import settings
+  (`read_import_options` / `set_import_options`), then place FBX/glTF models with
   `instance_scene` the same way as any `.tscn` prefab
 - **Screenshots**: render a scene for a few frames and get back the last frame as a PNG — the
   one capability that genuinely can't run under `--headless` (see below)
@@ -130,6 +131,10 @@ convention, where `root` is the scene root.
 | Tool | Description |
 |------|-------------|
 | `run_import` | Run Godot's import pipeline headless (`godot --headless --import`) and wait for it to finish. **Required before any asset copied into the project outside the editor** — 3D models, textures, audio — can be loaded, referenced, or instanced by other tools; they fail with a missing `.import` sidecar until this runs. Default timeout 120s (max 600s) since large asset batches take a while. |
+| `read_import_options` | Read a file's import settings from its `.import` sidecar — model root scale/type, animation import, mesh and physics generation, texture compression, audio loop mode, and so on. Returns every option with its current value. Non-JSON values come back tagged: `{"$var": "Vector2(1, 2)"}` for other Godot types, `{"$raw": "..."}` for data Godot can't parse standalone (e.g. a retarget `BoneMap` `Object(...)`). The file must have been imported once (`run_import`). |
+| `set_import_options` | Change import settings in the `.import` sidecar; takes effect on the next `run_import`. Only the named options are touched — every other byte of the file is preserved (including null-valued options, which Godot's own `ConfigFile` would silently drop). Unknown names are rejected with the list of valid ones; numbers are coerced to the option's existing int/float type; dictionary options like `_subresources` are **deep-merged**, and `{"$delete": true}` removes a nested key. `{"$var": "<variant text>"}` sets any Godot type; `{"$raw": "<variant text>"}` writes text verbatim, which is how to set options holding `Object(...)` data. Returns `before`/`after` for each change. |
+
+Import settings: `set_import_options` → `run_import` is the loop for anything configured in Godot's *Import* dock — verified end to end (editing `_subresources` → `{"nodes": {"PATH:Body": {"generate/physics": true}}}` and reimporting adds a `StaticBody3D` under `Body`). Option names are the exact keys shown by `read_import_options` (e.g. `nodes/root_scale`, `animation/fps`). Two behaviors worth knowing: `nodes/root_scale` is baked into the imported geometry rather than set as a node property, and a file only has a `.import` sidecar once it has been imported, so run `run_import` before reading or editing options on a new asset. To configure something Godot stores as `Object(...)` (like a retarget `BoneMap`), set it up once by hand in Advanced Import Settings, copy the text from `read_import_options`, and replay it with `{"$raw": ...}`.
 
 3D models specifically: `instance_scene` places a whole model (confirmed against a real imported `.gltf`); an individual mesh baked inside one can also be addressed as a sub-resource — `res://model.gltf::ArrayMesh_xxxxx` — and assigned via `set_node_properties` on a `MeshInstance3D`'s `mesh` property (also confirmed working). The exact sub-resource id isn't predictable in advance; read it off the model via `read_scene` first. Note this embeds a *copy* of the mesh into the target scene rather than keeping a live link back to the source file — reimporting the model won't update it. For anything that should stay live-linked, prefer `instance_scene` on the whole model.
 
@@ -178,7 +183,7 @@ justify it).
 
 ## Typical dev loop
 
-1. `run_import` — needed once after copying in any new asset (models, textures, audio)
+1. `run_import` — needed once after copying in any new asset (models, textures, audio); then `read_import_options` / `set_import_options` + `run_import` again to tune how it imports
 2. `read_scene` / `read_script` — see what's actually there, don't guess
 3. `edit_script` / `write_script` / `batch_add_nodes` / `instance_scene` / tilemap tools — make the change
 4. `run_and_verify` — run headless, check classified errors
