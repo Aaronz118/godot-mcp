@@ -12,6 +12,12 @@ signal tooling:
   edit properties on existing nodes; remove nodes (with confirmation); instance `.tscn` prefabs
 - **Verify**: run the project headless and get back *classified* errors/warnings (not a raw log);
   statically scan for broken `res://` references and orphaned `.import` files
+- **Restructure**: rename, move (reparent), and duplicate nodes, and edit groups, with `NodePath`
+  references following along
+- **Data resources**: read, create, and edit `.tres`/`.res` files — custom `class_name` resources
+  (items, abilities, loot tables), TileSets, materials — and build `SpriteFrames` from sprite sheets
+- **Refactor**: move or rename a file or whole folder and have every reference rewritten
+- **Check**: syntax/compile-check GDScript without running the game
 - **World content**: read, set, fill, copy, and paste TileMap/TileMapLayer cells
 - **Audio**: load sounds/music into AudioStreamPlayer nodes with player settings
 - **3D assets**: run Godot's import pipeline headlessly, tune per-file import settings
@@ -125,6 +131,10 @@ convention, where `root` is the scene root.
 | `remove_node` | Remove a node and its subtree. Destructive: requires `confirm: true`. |
 | `instance_scene` | Place a packed scene as a child inside a host scene (like dragging a scene into the editor dock). Works for `.tscn` prefabs **and imported 3D models** (`.fbx`, `.gltf`/`.glb`, `.obj`) — Godot treats an imported model as a PackedScene, confirmed against a real imported `.gltf`. Run `run_import` first if the model was added outside the editor. The instance keeps its link to the source file, so reimporting the model updates every placement. Optional properties (e.g. position) apply to the instance root. |
 | `load_audio` | Load a sound/music file (wav/ogg/mp3) into an `AudioStreamPlayer`/`2D`/`3D` node's stream, with optional player properties (`volume_db`, `autoplay`, `bus`, ...). |
+| `rename_node` | Rename a node. `NodePath` properties elsewhere in the scene that pointed at it (or anything beneath it) are rewritten to follow; signal connections follow automatically. Refuses name clashes and nodes owned by an instanced sub-scene. Not updated: animation track paths and NodePaths stored inside resources. |
+| `move_node` | Reparent a node and its subtree, optionally at a child `index`. Keeps its world position by default (`keepGlobalTransform`), the way the editor does. Refuses to move into its own subtree, onto a name clash, or nodes owned by an instanced sub-scene. |
+| `duplicate_node` | Copy a node and its subtree (properties, scripts, groups, connections; instanced sub-scenes stay instances) under a unique name, optionally under another parent. |
+| `set_node_groups` | Add and/or remove a node's groups (e.g. `enemies`). Saved with the scene. |
 
 ### Importing assets
 
@@ -138,6 +148,48 @@ Import settings: `set_import_options` → `run_import` is the loop for anything 
 
 3D models specifically: `instance_scene` places a whole model (confirmed against a real imported `.gltf`); an individual mesh baked inside one can also be addressed as a sub-resource — `res://model.gltf::ArrayMesh_xxxxx` — and assigned via `set_node_properties` on a `MeshInstance3D`'s `mesh` property (also confirmed working). The exact sub-resource id isn't predictable in advance; read it off the model via `read_scene` first. Note this embeds a *copy* of the mesh into the target scene rather than keeping a live link back to the source file — reimporting the model won't update it. For anything that should stay live-linked, prefer `instance_scene` on the whole model.
 
+### Data resources and sprite sheets
+
+Everything in a data-driven game that isn't a scene: item and ability definitions, loot tables,
+TileSets, materials, `SpriteFrames`. Works with built-in Resource classes and with your own
+`class_name` scripts that `extends Resource` (run `run_import` after adding a new one so Godot learns
+the class).
+
+| Tool | Description |
+|------|-------------|
+| `read_resource` | Read a `.tres`/`.res`: class, script, and the properties that differ from their defaults (`includeDefaults` for all). Value forms: JSON-native values as-is; `{"$res": "res://..."}` for an external resource; `{"$resource": {class, properties}}` for an embedded sub-resource; `{"$var": "Vector2(1, 2)"}` for other Godot types. Also returns the file's UID. |
+| `create_resource` | Create a resource of a built-in class or a custom `class_name`, with initial properties. Nothing is written if any property is invalid. Values: numbers/strings/bools; `[x, y]` arrays become `Vector2`/`Rect2`/`Color`/… where the property expects one; `"res://"` strings and `{"$res": ...}` load resources; `{"$new": {"class": ..., "properties": {...}}}` creates an embedded sub-resource (nest them); typed arrays like `Array[ItemData]` are built for you. New files get a UID like editor-made ones. Overwriting needs `confirmOverwrite: true`. |
+| `set_resource_properties` | Change properties on an existing resource; same value forms. Returns before/after per property, is all-or-nothing, and keeps the file's UID. |
+| `create_sprite_frames` | Build a `SpriteFrames` from a sprite sheet. Give the frame size and animations, each a sheet `row` (optionally `startColumn`/`frameCount`) or explicit `frames` indices (`row * columns + column`), with `fps` and `loop`. Returns the sheet's column/row count and fails clearly (naming the real sheet size) if a row, index, or frame size doesn't fit. Assign it with `set_node_properties`: `{"sprite_frames": "res://x.tres", "animation": "walk"}`. |
+
+Example — a TileSet with an atlas source, in one call, ready for the tilemap tools:
+
+```json
+{
+  "resourcePath": "tiles/ground.tres",
+  "type": "TileSet",
+  "properties": {
+    "tile_size": [16, 16],
+    "sources/0": {
+      "$new": {
+        "class": "TileSetAtlasSource",
+        "properties": {
+          "texture": "res://art/ground.png",
+          "texture_region_size": [16, 16],
+          "0:0/0": 0, "1:0/0": 0
+        }
+      }
+    }
+  }
+}
+```
+
+### Refactoring
+
+| Tool | Description |
+|------|-------------|
+| `move_asset` | Move or rename a file or a whole folder and fix every reference, like the editor's FileSystem dock. Moves the file with its `.import` and `.uid` sidecars; rewrites `res://` paths in scenes, resources, scripts, shaders, `project.godot`, export presets and JSON; then runs an import pass so Godot's caches (global classes, UIDs) follow. Never overwrites; refuses `project.godot`, `.godot/` and `.git/`. `uid://` references are unaffected. Binary `.res`/`.scn` files that reference the old path are listed (they can't be rewritten here). `dryRun: true` previews the plan. Follow with `validate_project`. |
+
 ### Verify loop
 
 | Tool | Description |
@@ -145,6 +197,7 @@ Import settings: `set_import_options` → `run_import` is the loop for anything 
 | `run_and_verify` | Run the project (or one scene) headless until exit or `timeoutMs` (default 15s). Returns exit code, classified `errors` / `warnings` (with `at:` source locations attached) and `prints`, instead of a raw dump. Exit-leak reports caused by the forced quit (e.g. an autoplaying music stream) are listed separately as `shutdownNotes`, not errors. `quitAfterFrames` maps to Godot's `--quit-after`. `includeSceneTree: true` also returns the runtime node tree (instanced sub-scenes expanded, `_ready` executed). Timing out is normal for a game with no quit condition. |
 | `capture_screenshot` | Render the project (or one scene) for `quitAfterFrames` frames (default 30) and return the last frame as a PNG, inline as base64 (up to 8MB) plus a file path. **Cannot run under `--headless`** — Godot's headless mode uses a dummy render driver with no real GPU work (confirmed: it crashes on frame capture). Runs with a real renderer instead, windowed and positioned far off-screen (`--position -10000,-10000`) to avoid disrupting the desktop. Needs a logged-in GUI session on the host; will not work over a headless SSH-only connection. Writes a numbered PNG sequence directly via `--write-movie <path>.png` — **no ffmpeg dependency**. `outputPath`, if given, is an absolute filesystem path (not `res://`-relative — this is a dev-tool artifact, not a project asset); omit it to get a temp file. |
 | `validate_project` | Static scan: missing `ext_resource` paths in `.tscn`/`.tres`, broken `preload()`/`load()` literals in `.gd` files, dead `res://` references in `project.godot`, and orphaned `.import` files. |
+| `check_scripts` | Syntax- and compile-check every `.gd` file (or the given `paths`) **without running the game**, returning errors with file and line. Loads scripts the way the engine does, after the first frame, so project autoloads and global classes resolve — no false errors for scripts that use singletons (Godot's own `--check-only` reports those). `addons/` is skipped unless `includeAddons`. Reports errors only: Godot emits GDScript warnings (unused variables etc.) only inside the editor. A broken script can cascade errors into scripts that depend on it. |
 
 ### Tilemap tools
 
@@ -185,6 +238,7 @@ justify it).
 
 - **Destructive operations require confirmation**: `remove_node` needs `confirm: true`, and `write_script` won't overwrite an existing file without `confirmOverwrite: true`.
 - **Scene edits never silently drop references.** Godot loads a scene whose script fails to compile (or whose texture isn't imported yet) with that property quietly null, and saving it would erase the reference for good. Before any scene is loaded for editing, every dependency is test-loaded; if any fails, the edit is refused and the file left untouched, with the culprits named (`check_scripts` for script errors, `run_import` for unimported assets, `validate_project` for missing files). This guard covers every scene-editing tool, including the upstream `add_node`, `load_sprite` and `save_scene`.
+- **UIDs survive edits.** Godot only writes a `uid=` header if the project's UID cache (`.godot/`, not in git) already knows the file, so after a fresh clone a plain save would silently strip UIDs from every scene you touch. Saves carry the existing header across verbatim, for scenes and resources alike.
 - **Autoloads work.** Operations wait one frame before running so project autoloads are registered; without that, any script that touches an autoload singleton fails to compile mid-edit.
 
 ## Typical dev loop
@@ -192,6 +246,7 @@ justify it).
 1. `run_import` — needed once after copying in any new asset (models, textures, audio); then `read_import_options` / `set_import_options` + `run_import` again to tune how it imports
 2. `read_scene` / `read_script` — see what's actually there, don't guess
 3. `edit_script` / `write_script` / `batch_add_nodes` / `instance_scene` / tilemap tools — make the change
+   (`check_scripts` right after any script edit; `rename_node` / `move_node` / `move_asset` to reorganize)
 4. `run_and_verify` — run headless, check classified errors
 5. `validate_project` — confirm no references broke
 

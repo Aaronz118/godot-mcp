@@ -8,8 +8,8 @@
  */
 
 import { fileURLToPath } from 'url';
-import { join, dirname, basename, normalize } from 'path';
-import { existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, statSync } from 'fs';
+import { join, dirname, basename, normalize, isAbsolute } from 'path';
+import { existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, statSync, renameSync } from 'fs';
 import { spawn, execFile } from 'child_process';
 import { promisify } from 'util';
 import { tmpdir } from 'os';
@@ -1052,6 +1052,162 @@ class GodotServer {
           },
         },
         {
+          name: 'check_scripts',
+          description: 'Check GDScript files for parse and compile errors without running the game. Loads every .gd file (or the given ones) the way the engine does and returns the errors with file and line. Project autoloads and global classes resolve correctly, so there are no false errors for scripts that use singletons. A script that fails can cascade errors into scripts that depend on it. Reports errors only: Godot emits GDScript warnings (unused variables and the like) only inside the editor. addons/ is skipped unless includeAddons is true (editor plugins reference classes that do not exist at runtime).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              paths: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional: specific .gd files to check (relative to project). Omit to check every script.',
+              },
+              includeAddons: { type: 'boolean', description: 'Also check scripts under addons/ (default false)' },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'rename_node',
+          description: 'Rename a node in a scene. NodePath properties elsewhere in the scene that pointed at the renamed node (or anything under it) are rewritten to follow it, and signal connections follow automatically. Not updated: animation track paths and NodePaths stored inside resources. Nodes inside an instanced sub-scene belong to that scene and cannot be renamed here.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              scenePath: { type: 'string', description: 'Path to the scene file (relative to project)' },
+              nodePath: { type: 'string', description: 'Path to the node (e.g. "root/Player")' },
+              newName: { type: 'string', description: 'New name; cannot be empty or contain . : @ / " %' },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'newName'],
+          },
+        },
+        {
+          name: 'move_node',
+          description: 'Reparent a node (with its whole subtree) under a different parent, optionally at a given child index. By default the node keeps its position in the world (global transform, for 2D and 3D nodes), the way the editor does; pass keepGlobalTransform: false to keep its local values instead. NodePath properties pointing at the moved nodes are rewritten. Refuses to move into its own subtree, onto a name clash, or nodes owned by an instanced sub-scene.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              scenePath: { type: 'string', description: 'Path to the scene file (relative to project)' },
+              nodePath: { type: 'string', description: 'Path to the node to move' },
+              newParentPath: { type: 'string', description: 'Path to the new parent (e.g. "root/Enemies")' },
+              index: { type: 'number', description: 'Optional position among the new parent\'s children (0 = first, -1 = last)' },
+              keepGlobalTransform: { type: 'boolean', description: 'Keep the node\'s world position/rotation/scale when changing parent (default true)' },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath', 'newParentPath'],
+          },
+        },
+        {
+          name: 'duplicate_node',
+          description: 'Duplicate a node and its subtree (properties, scripts, groups, signal connections; instanced sub-scenes stay instances). The copy goes under the same parent unless parentNodePath is given, and gets a unique name (e.g. "Goblin2") unless newName is given.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              scenePath: { type: 'string', description: 'Path to the scene file (relative to project)' },
+              nodePath: { type: 'string', description: 'Path to the node to duplicate' },
+              newName: { type: 'string', description: 'Optional name for the copy' },
+              parentNodePath: { type: 'string', description: 'Optional parent for the copy (default: the original\'s parent)' },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath'],
+          },
+        },
+        {
+          name: 'set_node_groups',
+          description: 'Add and/or remove a node\'s groups (e.g. "enemies"). Groups are saved with the scene. Returns the node\'s resulting groups.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              scenePath: { type: 'string', description: 'Path to the scene file (relative to project)' },
+              nodePath: { type: 'string', description: 'Path to the node' },
+              add: { type: 'array', items: { type: 'string' }, description: 'Groups to add' },
+              remove: { type: 'array', items: { type: 'string' }, description: 'Groups to remove' },
+            },
+            required: ['projectPath', 'scenePath', 'nodePath'],
+          },
+        },
+        {
+          name: 'read_resource',
+          description: 'Read a data resource (.tres/.res): materials, themes, TileSets, SpriteFrames, curves, and custom Resource scripts such as item or ability definitions. Returns its class, script, and properties that differ from their defaults (includeDefaults for all). Value forms: JSON-native values as-is; StringName/NodePath as strings; {"$res": "res://..."} for an external resource; {"$resource": {class, properties}} for an embedded sub-resource; {"$var": "Vector2(1, 2)"} for other Godot types. For scenes use read_scene.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              resourcePath: { type: 'string', description: 'Path to the .tres/.res file (relative to project)' },
+              includeDefaults: { type: 'boolean', description: 'Include properties that still have their default value (default false)' },
+            },
+            required: ['projectPath', 'resourcePath'],
+          },
+        },
+        {
+          name: 'create_resource',
+          description: 'Create a data resource file (.tres/.res) of a built-in Resource class (TileSet, StandardMaterial3D, Curve, ...) or a custom class_name script that extends Resource (e.g. an ItemData or AbilityData), with initial properties. Nothing is written if any property is invalid. Property values: numbers/strings/bools; [x, y] arrays become Vector2/Vector2i/Vector3/Rect2/Color where the property expects one; "res://" strings and {"$res": "..."} load resources; {"$var": "<variant text>"} sets any Godot type; {"$new": {"class": "AtlasTexture", "properties": {...}}} creates an embedded sub-resource (nest them to build things like a TileSet with an atlas source: {"sources/0": {"$new": {"class": "TileSetAtlasSource", "properties": {"texture": "res://tiles.png", "texture_region_size": [16, 16], "0:0/0": 0}}}}). Typed arrays (Array[ItemData]) are built automatically. Overwriting an existing file requires confirmOverwrite: true.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              resourcePath: { type: 'string', description: 'Where to save it (relative to project, ending in .tres or .res)' },
+              type: { type: 'string', description: 'Resource class: a built-in name (e.g. "TileSet") or a class_name script that extends Resource' },
+              properties: { type: 'object', description: 'Initial property values' },
+              confirmOverwrite: { type: 'boolean', description: 'Must be true to overwrite an existing file' },
+            },
+            required: ['projectPath', 'resourcePath', 'type'],
+          },
+        },
+        {
+          name: 'set_resource_properties',
+          description: 'Change properties on an existing data resource (.tres/.res) and save it; the file\'s UID is preserved. Same value forms as create_resource ($res, $var, $new, vectors as arrays, typed arrays). Returns before/after per property; nothing is written if any property is invalid. Refuses if the resource depends on something that fails to load.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              resourcePath: { type: 'string', description: 'Path to the .tres/.res file (relative to project)' },
+              properties: { type: 'object', description: 'Property name -> new value' },
+            },
+            required: ['projectPath', 'resourcePath', 'properties'],
+          },
+        },
+        {
+          name: 'create_sprite_frames',
+          description: 'Build a SpriteFrames resource (for AnimatedSprite2D/3D) from a sprite sheet, the way the editor\'s "add frames from sprite sheet" does. Give the frame size and a list of animations; each is a sheet row (optionally startColumn and frameCount) or an explicit list of frame indices (index = row * columns + column, counting left to right, top to bottom), with fps (default 10) and loop (default true). Returns the sheet\'s column/row count. Then assign it with set_node_properties: {"sprite_frames": "res://x.tres", "animation": "walk"}. The texture must be imported (run_import). Overwriting requires confirmOverwrite: true.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              resourcePath: { type: 'string', description: 'Where to save the SpriteFrames (relative to project, ending in .tres or .res)' },
+              texturePath: { type: 'string', description: 'The sprite sheet image (relative to project)' },
+              frameWidth: { type: 'number', description: 'Width of one frame in pixels' },
+              frameHeight: { type: 'number', description: 'Height of one frame in pixels' },
+              animations: {
+                type: 'array',
+                items: { type: 'object' },
+                description: 'Animations: [{name, row, startColumn?, frameCount?, fps?, loop?} or {name, frames: [indices], fps?, loop?}, ...]',
+              },
+              margin: { type: 'number', description: 'Pixels of border around the whole sheet (default 0)' },
+              separation: { type: 'number', description: 'Pixels between frames (default 0)' },
+              confirmOverwrite: { type: 'boolean', description: 'Must be true to overwrite an existing file' },
+            },
+            required: ['projectPath', 'resourcePath', 'texturePath', 'frameWidth', 'frameHeight', 'animations'],
+          },
+        },
+        {
+          name: 'move_asset',
+          description: 'Move or rename a file or a whole folder and fix every reference to it, the way the editor\'s FileSystem dock does. Moves the file with its .import and .uid sidecars, rewrites res:// paths in scenes, resources, scripts, shaders, project.godot, export presets and JSON, then runs an import pass so Godot\'s caches follow. Refuses if the destination exists. References by uid:// are unaffected. Not rewritten: relative paths, and paths built at runtime from strings; binary .res/.scn files that reference the old path are reported. Use dryRun: true to preview.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              from: { type: 'string', description: 'Current path of the file or folder (relative to project or res://)' },
+              to: { type: 'string', description: 'New path (relative to project or res://); parent folders are created' },
+              dryRun: { type: 'boolean', description: 'Report what would change without changing anything' },
+              refreshImport: { type: 'boolean', description: 'Run an import pass afterwards so caches (global classes, UIDs) are refreshed (default true)' },
+            },
+            required: ['projectPath', 'from', 'to'],
+          },
+        },
+        {
           name: 'read_import_options',
           description: 'Read a file\'s import settings from its .import sidecar (model scale/root type/animation import, texture compression, audio loop mode, ...). Returns every option with its current value. Values that are not plain JSON come back tagged: {"$var": "Vector2(1, 2)"} for other Godot types, {"$raw": "..."} for data Godot cannot parse standalone (e.g. a BoneMap Object(...)). The file must already have been imported once (run_import).',
           inputSchema: {
@@ -1679,6 +1835,26 @@ class GodotServer {
           return await this.handleRunImport(request.params.arguments);
         case 'capture_screenshot':
           return await this.handleCaptureScreenshot(request.params.arguments);
+        case 'check_scripts':
+          return await this.handleCheckScripts(request.params.arguments);
+        case 'rename_node':
+          return await this.handleRenameNode(request.params.arguments);
+        case 'move_node':
+          return await this.handleMoveNode(request.params.arguments);
+        case 'duplicate_node':
+          return await this.handleDuplicateNode(request.params.arguments);
+        case 'set_node_groups':
+          return await this.handleSetNodeGroups(request.params.arguments);
+        case 'read_resource':
+          return await this.handleReadResource(request.params.arguments);
+        case 'create_resource':
+          return await this.handleCreateResource(request.params.arguments);
+        case 'set_resource_properties':
+          return await this.handleSetResourceProperties(request.params.arguments);
+        case 'create_sprite_frames':
+          return await this.handleCreateSpriteFrames(request.params.arguments);
+        case 'move_asset':
+          return await this.handleMoveAsset(request.params.arguments);
         case 'read_import_options':
           return await this.handleReadImportOptions(request.params.arguments);
         case 'set_import_options':
@@ -3340,7 +3516,7 @@ class GodotServer {
   private spawnGodotWithTimeout(
     cmdArgs: string[],
     timeoutMs: number
-  ): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; spawnError?: string }> {
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null; signal: string | null; timedOut: boolean; spawnError?: string }> {
     return new Promise((resolve) => {
       const child = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
       let stdout = '';
@@ -3358,11 +3534,11 @@ class GodotServer {
       });
       child.on('error', (err: Error) => {
         clearTimeout(timer);
-        resolve({ stdout, stderr, exitCode: null, timedOut, spawnError: err.message });
+        resolve({ stdout, stderr, exitCode: null, signal: null, timedOut, spawnError: err.message });
       });
-      child.on('close', (code: number | null) => {
+      child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
         clearTimeout(timer);
-        resolve({ stdout, stderr, exitCode: code, timedOut });
+        resolve({ stdout, stderr, exitCode: code, signal, timedOut });
       });
     });
   }
@@ -3426,6 +3602,10 @@ class GodotServer {
     }
     if (run.timedOut) {
       result.timeoutNote = 'Import did not finish within timeoutMs. Re-run with a larger timeoutMs, or split the asset batch and import in smaller groups.';
+    }
+    if (run.signal && !run.timedOut) {
+      result.signal = run.signal;
+      result.crashNote = `Godot was terminated by ${run.signal} before finishing, so the import may be incomplete. If it was an engine crash the output above holds the backtrace; re-running usually succeeds.`;
     }
 
     return this.createJsonResponse(result);
@@ -3584,6 +3764,570 @@ class GodotServer {
     return this.createJsonResponse(result);
   }
 
+  // ============================================================
+  // check_scripts, node restructuring, resources, sprite frames, move_asset
+  // ============================================================
+
+  /**
+   * Turn Godot's script error output into per-file diagnostics. Errors look like
+   *   SCRIPT ERROR: Parse Error: Expected parameter name.
+   *             at: GDScript::reload (res://scripts/x.gd:3)
+   */
+  private parseScriptDiagnostics(output: string): {
+    byFile: Map<string, Array<{ severity: 'error' | 'warning'; line: number | null; message: string }>>;
+    unattributed: string[];
+  } {
+    const byFile = new Map<string, Array<{ severity: 'error' | 'warning'; line: number | null; message: string }>>();
+    const unattributed: string[] = [];
+    const seen = new Set<string>();
+    let pending: { severity: 'error' | 'warning'; message: string } | null = null;
+
+    const flush = () => {
+      if (pending) {
+        const key = `-|${pending.severity}|${pending.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          unattributed.push(pending.message);
+        }
+        pending = null;
+      }
+    };
+
+    for (const raw of output.split('\n')) {
+      const line = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r$/, '');
+      const header = line.match(/^(SCRIPT ERROR|SCRIPT WARNING|ERROR|WARNING):\s*(.*)$/);
+      if (header) {
+        flush();
+        const message = header[2];
+        const isScriptLine = header[1].startsWith('SCRIPT') || /^(Parse|Compile) Error/.test(message);
+        // "Failed to load script ..." repeats an error already reported with its line
+        if (!isScriptLine || /^Failed to load script/.test(message)) {
+          pending = null;
+          continue;
+        }
+        pending = { severity: header[1].includes('WARNING') ? 'warning' : 'error', message: message.replace(/^(Parse|Compile) Error:\s*/, '') };
+        continue;
+      }
+      const location = line.match(/^\s*at:\s+.*\((res:\/\/[^()]+?):(\d+)\)\s*$/);
+      if (location && pending) {
+        const file = location[1];
+        const entry = { severity: pending.severity, line: parseInt(location[2], 10), message: pending.message };
+        const key = `${file}|${entry.line}|${entry.severity}|${entry.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          if (!byFile.has(file)) {
+            byFile.set(file, []);
+          }
+          byFile.get(file)!.push(entry);
+        }
+        pending = null;
+      }
+    }
+    flush();
+    return { byFile, unattributed };
+  }
+
+  /**
+   * Handle the check_scripts tool
+   */
+  private async handleCheckScripts(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath']);
+    if (invalid) {
+      return invalid;
+    }
+    const params: any = {};
+    if (args.paths !== undefined) {
+      if (!Array.isArray(args.paths) || args.paths.some((p: any) => typeof p !== 'string' || !p.endsWith('.gd') || !this.validatePath(p))) {
+        return this.createErrorResponse(
+          'paths must be an array of .gd file paths without ".."',
+          ['Example: ["scripts/player.gd", "scripts/combat/abilities.gd"]']
+        );
+      }
+      params.paths = args.paths;
+    }
+    if (args.includeAddons === true) {
+      params.includeAddons = true;
+    }
+
+    try {
+      const { stdout, stderr } = await this.executeOperation('check_scripts', params, args.projectPath);
+      const result = this.parseOperationResult(stdout);
+      if (!result || result.success === false) {
+        return this.createErrorResponse(`check_scripts failed: ${result?.error || 'no result returned'}\n${stderr.slice(0, 500)}`);
+      }
+      const { byFile, unattributed } = this.parseScriptDiagnostics(`${stdout}\n${stderr}`);
+      const files: any[] = [];
+      let errorCount = 0;
+      let warningCount = 0;
+      let failing = 0;
+      for (const entry of result.results as Array<{ path: string; ok: boolean; missing?: boolean }>) {
+        const diagnostics = byFile.get(entry.path) ?? [];
+        const errors = diagnostics.filter((d) => d.severity === 'error').map(({ line, message }) => ({ line, message }));
+        const warnings = diagnostics.filter((d) => d.severity === 'warning').map(({ line, message }) => ({ line, message }));
+        if (!entry.ok) {
+          failing++;
+          if (entry.missing) {
+            errors.push({ line: null, message: 'File does not exist' });
+          } else if (errors.length === 0) {
+            errors.push({ line: null, message: 'Failed to load (no error detail was captured)' });
+          }
+        }
+        errorCount += errors.length;
+        warningCount += warnings.length;
+        if (!entry.ok || warnings.length > 0) {
+          files.push({ path: entry.path, ok: entry.ok, errors, warnings });
+        }
+      }
+      return this.createJsonResponse({
+        ok: failing === 0,
+        checked: result.checked,
+        failing,
+        errorCount,
+        ...(warningCount > 0 ? { warningCount } : {}),
+        files,
+        ...(unattributed.length > 0 ? { unattributed } : {}),
+      });
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Failed to run check_scripts: ${error?.message || 'Unknown error'}`,
+        ['Ensure Godot is installed correctly', 'Check the GODOT_PATH environment variable']
+      );
+    }
+  }
+
+  /**
+   * Handle the rename_node tool
+   */
+  private async handleRenameNode(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (typeof args.newName !== 'string' || args.newName.trim() === '' || /[.:@/"%]/.test(args.newName)) {
+      return this.createErrorResponse(
+        'Invalid newName: it cannot be empty or contain . : @ / " %',
+        ['Pass a plain node name such as "Goblin" or "Boss_Arena"']
+      );
+    }
+    return await this.runStructuredOperation(
+      'rename_node',
+      { scenePath: args.scenePath, nodePath: args.nodePath, newName: args.newName },
+      args.projectPath,
+      ['Use read_scene to check the node path', 'A sibling may already use that name']
+    );
+  }
+
+  /**
+   * Handle the move_node tool
+   */
+  private async handleMoveNode(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath', 'newParentPath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (args.index !== undefined && !Number.isInteger(Number(args.index))) {
+      return this.createErrorResponse('index must be an integer (0 = first child, -1 = last)');
+    }
+    const params: any = { scenePath: args.scenePath, nodePath: args.nodePath, newParentPath: args.newParentPath };
+    if (args.index !== undefined) {
+      params.index = Number(args.index);
+    }
+    if (args.keepGlobalTransform !== undefined) {
+      params.keepGlobalTransform = args.keepGlobalTransform === true;
+    }
+    return await this.runStructuredOperation('move_node', params, args.projectPath, [
+      'Use read_scene to check both node paths',
+      'The new parent may already have a child with this name; rename one first',
+    ]);
+  }
+
+  /**
+   * Handle the duplicate_node tool
+   */
+  private async handleDuplicateNode(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (args.newName !== undefined && (typeof args.newName !== 'string' || /[.:@/"%]/.test(args.newName))) {
+      return this.createErrorResponse('Invalid newName: it cannot contain . : @ / " %');
+    }
+    if (args.parentNodePath && !this.validatePath(args.parentNodePath)) {
+      return this.createErrorResponse(`Invalid parentNodePath: ${args.parentNodePath}`);
+    }
+    const params: any = { scenePath: args.scenePath, nodePath: args.nodePath };
+    if (args.newName) {
+      params.newName = args.newName;
+    }
+    if (args.parentNodePath) {
+      params.parentNodePath = args.parentNodePath;
+    }
+    return await this.runStructuredOperation('duplicate_node', params, args.projectPath, [
+      'Use read_scene to check the node path',
+      'The scene root cannot be duplicated',
+    ]);
+  }
+
+  /**
+   * Handle the set_node_groups tool
+   */
+  private async handleSetNodeGroups(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateSceneArgs(args, ['projectPath', 'scenePath', 'nodePath']);
+    if (invalid) {
+      return invalid;
+    }
+    const clean = (value: any): string[] | null =>
+      Array.isArray(value) && value.every((g: any) => typeof g === 'string' && g.trim() !== '') ? value : null;
+    const add = args.add === undefined ? [] : clean(args.add);
+    const remove = args.remove === undefined ? [] : clean(args.remove);
+    if (add === null || remove === null) {
+      return this.createErrorResponse('add and remove must be arrays of non-empty group names');
+    }
+    if (add.length === 0 && remove.length === 0) {
+      return this.createErrorResponse('Nothing to do: pass add and/or remove', ['Example: {"add": ["enemies"], "remove": ["neutral"]}']);
+    }
+    return await this.runStructuredOperation(
+      'set_node_groups',
+      { scenePath: args.scenePath, nodePath: args.nodePath, add, remove },
+      args.projectPath,
+      ['Use read_scene to check the node path']
+    );
+  }
+
+  /**
+   * Shared checks for the resource tools: a project, a .tres/.res path
+   */
+  private validateResourceArgs(args: any, mustExist: boolean): any | null {
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'resourcePath']);
+    if (invalid) {
+      return invalid;
+    }
+    if (!/\.(tres|res)$/.test(args.resourcePath)) {
+      return this.createErrorResponse(
+        'resourcePath must end in .tres (text) or .res (binary)',
+        ['Scenes (.tscn) are handled by the scene tools, not the resource tools']
+      );
+    }
+    const file = this.resolveProjectFile(args.projectPath, args.resourcePath);
+    if (mustExist && !existsSync(file.abs)) {
+      return this.createErrorResponse(
+        `Resource does not exist: ${args.resourcePath}`,
+        ['Use create_resource to make a new one']
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Handle the read_resource tool
+   */
+  private async handleReadResource(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateResourceArgs(args, true);
+    if (invalid) {
+      return invalid;
+    }
+    const params: any = { resourcePath: args.resourcePath };
+    if (args.includeDefaults === true) {
+      params.includeDefaults = true;
+    }
+    return await this.runStructuredOperation('read_resource', params, args.projectPath, [
+      'The resource may depend on a script with errors (check_scripts) or an unimported asset (run_import)',
+    ]);
+  }
+
+  /**
+   * Handle the create_resource tool
+   */
+  private async handleCreateResource(args: any) {
+    // Property names/values can hold keys the snake/camel normalizer would corrupt,
+    // so they are captured untouched and passed to Godot as an opaque JSON string
+    const rawProperties = args?.properties;
+    args = this.normalizeParameters(args);
+    const invalid = this.validateResourceArgs(args, false);
+    if (invalid) {
+      return invalid;
+    }
+    if (!this.validateClassName(args.type)) {
+      return this.createErrorResponse(
+        'Invalid type: it must be a class name such as "TileSet" or "ItemData"',
+        ['Use a built-in Resource class or the class_name of a script that extends Resource']
+      );
+    }
+    if (rawProperties !== undefined && (typeof rawProperties !== 'object' || rawProperties === null || Array.isArray(rawProperties))) {
+      return this.createErrorResponse('properties must be an object');
+    }
+    const file = this.resolveProjectFile(args.projectPath, args.resourcePath);
+    if (existsSync(file.abs) && args.confirmOverwrite !== true) {
+      return this.createErrorResponse(
+        `Resource already exists: ${file.res}. Overwriting requires confirmation.`,
+        [
+          'Pass confirmOverwrite: true to replace it',
+          'Use set_resource_properties to change an existing resource instead of recreating it',
+        ]
+      );
+    }
+    return await this.runStructuredOperation(
+      'create_resource',
+      { resourcePath: args.resourcePath, type: args.type, propertiesJson: JSON.stringify(rawProperties ?? {}) },
+      args.projectPath,
+      [
+        'Check the class name (custom classes need a class_name and must extend Resource; run_import refreshes the class list)',
+        'Use read_resource on a similar file to see the property names and value forms',
+      ]
+    );
+  }
+
+  /**
+   * Handle the set_resource_properties tool
+   */
+  private async handleSetResourceProperties(args: any) {
+    const rawProperties = args?.properties;
+    args = this.normalizeParameters(args);
+    const invalid = this.validateResourceArgs(args, true);
+    if (invalid) {
+      return invalid;
+    }
+    if (typeof rawProperties !== 'object' || rawProperties === null || Array.isArray(rawProperties) || Object.keys(rawProperties).length === 0) {
+      return this.createErrorResponse(
+        'Missing or empty properties parameter',
+        ['Pass properties as an object, e.g. {"damage": 12}; use read_resource to see names and value forms']
+      );
+    }
+    return await this.runStructuredOperation(
+      'set_resource_properties',
+      { resourcePath: args.resourcePath, propertiesJson: JSON.stringify(rawProperties) },
+      args.projectPath,
+      ['Use read_resource to see the valid property names and current values']
+    );
+  }
+
+  /**
+   * Handle the create_sprite_frames tool
+   */
+  private async handleCreateSpriteFrames(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateResourceArgs(args, false) || this.validateProjectArgs(args, ['texturePath']);
+    if (invalid) {
+      return invalid;
+    }
+    for (const key of ['frameWidth', 'frameHeight']) {
+      if (!Number.isInteger(Number(args[key])) || Number(args[key]) < 1) {
+        return this.createErrorResponse(`${key} must be a positive integer (pixels)`);
+      }
+    }
+    for (const key of ['margin', 'separation']) {
+      if (args[key] !== undefined && (!Number.isInteger(Number(args[key])) || Number(args[key]) < 0)) {
+        return this.createErrorResponse(`${key} must be a non-negative integer (pixels)`);
+      }
+    }
+    if (!Array.isArray(args.animations) || args.animations.length === 0) {
+      return this.createErrorResponse(
+        'animations must be a non-empty array',
+        ['Example: [{"name": "walk", "row": 1, "fps": 8}, {"name": "idle", "frames": [0, 1], "loop": true}]']
+      );
+    }
+    const names = new Set<string>();
+    for (const anim of args.animations) {
+      if (typeof anim !== 'object' || anim === null || typeof anim.name !== 'string' || anim.name === '') {
+        return this.createErrorResponse(`Every animation needs a name: ${JSON.stringify(anim)}`);
+      }
+      if (names.has(anim.name)) {
+        return this.createErrorResponse(`Duplicate animation name: ${anim.name}`);
+      }
+      names.add(anim.name);
+      if (anim.row === undefined && !Array.isArray(anim.frames)) {
+        return this.createErrorResponse(`Animation '${anim.name}' needs either row or frames`, ['row: a sheet row (0-based); frames: explicit indices (row * columns + column)']);
+      }
+      if (anim.fps !== undefined && !(Number(anim.fps) > 0)) {
+        return this.createErrorResponse(`Animation '${anim.name}': fps must be greater than 0`);
+      }
+    }
+    const texture = this.resolveProjectFile(args.projectPath, args.texturePath);
+    if (!existsSync(texture.abs)) {
+      return this.createErrorResponse(`Texture does not exist: ${args.texturePath}`);
+    }
+    if (!existsSync(`${texture.abs}.import`)) {
+      return this.createErrorResponse(
+        `Texture has not been imported yet: ${args.texturePath}`,
+        ['Run run_import first so Godot generates its import data']
+      );
+    }
+    const file = this.resolveProjectFile(args.projectPath, args.resourcePath);
+    if (existsSync(file.abs) && args.confirmOverwrite !== true) {
+      return this.createErrorResponse(
+        `Resource already exists: ${file.res}. Overwriting requires confirmation.`,
+        ['Pass confirmOverwrite: true to replace it']
+      );
+    }
+    const params: any = {
+      resourcePath: args.resourcePath,
+      texturePath: args.texturePath,
+      frameWidth: Number(args.frameWidth),
+      frameHeight: Number(args.frameHeight),
+      animations: args.animations,
+    };
+    if (args.margin !== undefined) {
+      params.margin = Number(args.margin);
+    }
+    if (args.separation !== undefined) {
+      params.separation = Number(args.separation);
+    }
+    return await this.runStructuredOperation('create_sprite_frames', params, args.projectPath, [
+      'Check that the frame size divides the sheet (the error names the sheet size)',
+      'Frame indices count left to right, top to bottom',
+    ]);
+  }
+
+  /**
+   * Handle the move_asset tool
+   */
+  private async handleMoveAsset(args: any) {
+    args = this.normalizeParameters(args);
+    const invalid = this.validateProjectArgs(args, ['projectPath', 'from', 'to']);
+    if (invalid) {
+      return invalid;
+    }
+    const clean = (p: string): string => p.replace(/^res:\/\//, '').replace(/\/+$/, '');
+    const from = clean(args.from);
+    const to = clean(args.to);
+    if (isAbsolute(from) || isAbsolute(to) || from === '' || to === '') {
+      return this.createErrorResponse('from and to must be paths inside the project (relative, or res://...)');
+    }
+    if (from === to) {
+      return this.createErrorResponse('from and to are the same path');
+    }
+    const protectedPaths = ['project.godot', 'export_presets.cfg'];
+    const isProtected = (p: string) => protectedPaths.includes(p) || p === '.godot' || p.startsWith('.godot/') || p === '.git' || p.startsWith('.git/');
+    if (isProtected(from) || isProtected(to)) {
+      return this.createErrorResponse(
+        'Refusing to move project.godot, export presets, or anything under .godot/ or .git/',
+        ['These are managed by Godot or by git']
+      );
+    }
+    const srcAbs = join(args.projectPath, from);
+    const dstAbs = join(args.projectPath, to);
+    if (!existsSync(srcAbs)) {
+      return this.createErrorResponse(`Nothing to move: ${from} does not exist`);
+    }
+    if (existsSync(dstAbs)) {
+      return this.createErrorResponse(
+        `Destination already exists: ${to}`,
+        ['Pick a different destination; move_asset never overwrites']
+      );
+    }
+    const isDir = statSync(srcAbs).isDirectory();
+    if (isDir && `${to}/`.startsWith(`${from}/`)) {
+      return this.createErrorResponse('Cannot move a folder into itself');
+    }
+
+    const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const oldRes = `res://${from}`;
+    const newRes = `res://${to}`;
+    // A file path must not be a prefix of a longer name (res://a.png vs res://a.png2)
+    const pattern = isDir
+      ? new RegExp(escapeRegex(`${oldRes}/`), 'g')
+      : new RegExp(`${escapeRegex(oldRes)}(?![A-Za-z0-9_\\-./])`, 'g');
+    const replacement = isDir ? `${newRes}/` : newRes;
+
+    // Where each existing file ends up after the move
+    const sidecars = isDir ? [] : ['.import', '.uid'];
+    const afterMove = (rel: string): string => {
+      if (isDir && rel.startsWith(`${from}/`)) {
+        return `${to}${rel.slice(from.length)}`;
+      }
+      if (!isDir) {
+        if (rel === from) {
+          return to;
+        }
+        for (const suffix of sidecars) {
+          if (rel === `${from}${suffix}`) {
+            return `${to}${suffix}`;
+          }
+        }
+      }
+      return rel;
+    };
+
+    const textExtensions = new Set(['.tscn', '.tres', '.gd', '.gdshader', '.gdshaderinc', '.cfg', '.import', '.json', '.godot']);
+    const files: string[] = [];
+    this.walkProjectFiles(args.projectPath, '', files);
+    const rewrites: Array<{ before: string; after: string; count: number }> = [];
+    const binaryReferences: string[] = [];
+    for (const rel of files) {
+      const dot = rel.lastIndexOf('.');
+      const ext = dot === -1 ? '' : rel.slice(dot);
+      const abs = join(args.projectPath, rel);
+      if (ext === '.res' || ext === '.scn') {
+        if (readFileSync(abs).includes(isDir ? `${oldRes}/` : oldRes)) {
+          binaryReferences.push(rel);
+        }
+        continue;
+      }
+      if (!textExtensions.has(ext) && rel !== 'project.godot') {
+        continue;
+      }
+      const matches = readFileSync(abs, 'utf8').match(pattern);
+      if (matches && matches.length > 0) {
+        rewrites.push({ before: rel, after: afterMove(rel), count: matches.length });
+      }
+    }
+
+    const summary: any = {
+      from,
+      to,
+      kind: isDir ? 'folder' : 'file',
+      dryRun: args.dryRun === true,
+      filesWithUpdatedReferences: rewrites.length,
+      referencesUpdated: rewrites.reduce((sum, r) => sum + r.count, 0),
+      files: rewrites.map((r) => ({ file: r.after, references: r.count })),
+    };
+    if (binaryReferences.length > 0) {
+      summary.binaryReferences = binaryReferences;
+      summary.binaryReferencesNote = 'These binary resources reference the old path and cannot be rewritten here; re-save them from the editor or recreate them.';
+    }
+    if (args.dryRun === true) {
+      return this.createJsonResponse(summary);
+    }
+
+    try {
+      mkdirSync(dirname(dstAbs), { recursive: true });
+      renameSync(srcAbs, dstAbs);
+      for (const suffix of sidecars) {
+        if (existsSync(`${srcAbs}${suffix}`)) {
+          renameSync(`${srcAbs}${suffix}`, `${dstAbs}${suffix}`);
+        }
+      }
+      for (const rewrite of rewrites) {
+        const abs = join(args.projectPath, rewrite.after);
+        writeFileSync(abs, readFileSync(abs, 'utf8').replace(pattern, replacement), 'utf8');
+      }
+    } catch (error: any) {
+      return this.createErrorResponse(
+        `Move failed part-way: ${error?.message || 'Unknown error'}`,
+        ['Check git status / the file system: some files may already have moved', 'Run validate_project to find any broken references']
+      );
+    }
+
+    if (args.refreshImport !== false) {
+      if (!this.godotPath) {
+        await this.detectGodotPath();
+      }
+      if (this.godotPath) {
+        const run = await this.spawnGodotWithTimeout(['--headless', '--path', args.projectPath, '--import'], 120000);
+        const { errors } = this.classifyGodotOutput(run.stdout, run.stderr);
+        summary.refresh = { ran: !run.spawnError, exitCode: run.exitCode, timedOut: run.timedOut, errorCount: errors.length, errors: errors.slice(0, 5) };
+      }
+    }
+    summary.note = 'Run validate_project to confirm no references were missed.';
+    return this.createJsonResponse(summary);
+  }
+
   /**
    * Shared checks for the import-option tools: valid project and path, and the
    * .import sidecar must exist (a file is only editable once it has been imported)
@@ -3721,6 +4465,10 @@ class GodotServer {
     if (shutdownNotes.length > 0) {
       // Leak reports from the forced quit; expected for a running game, listed separately
       result.shutdownNotes = shutdownNotes;
+    }
+    if (run.signal && !run.timedOut) {
+      result.signal = run.signal;
+      result.crashNote = `Godot was terminated by ${run.signal}. If it was an engine crash the output above holds the backtrace.`;
     }
     if (prints.length > maxPrints) {
       result.printsTruncated = prints.length - maxPrints;
