@@ -6,6 +6,7 @@ import { rmSync, mkdirSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
+import { deflateSync } from 'zlib';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PROJ = join(tmpdir(), 'godot-mcp-e2e-testproj');
@@ -20,6 +21,10 @@ writeFileSync(`${PROJ}/project.godot`, `config_version=5
 
 config/name="McpTestProject"
 run/main_scene="res://scenes/main.tscn"
+
+[autoload]
+
+GameState="*res://scripts/game_state.gd"
 `);
 writeFileSync(`${PROJ}/tileset.tres`, `[gd_resource type="TileSet" load_steps=3 format=3]
 
@@ -112,6 +117,51 @@ function makeWav() {
   header.writeUInt32LE(data.length, 40);
   return Buffer.concat([header, data]);
 }
+// autoload singleton + scripts/scenes that exercise the load-failure guard
+writeFileSync(`${PROJ}/scripts/game_state.gd`, `extends Node\n\nvar gold := 0\n`);
+writeFileSync(`${PROJ}/scripts/uses_autoload.gd`, `extends Node2D\n\nfunc _ready():\n\tGameState.gold += 1\n`);
+writeFileSync(`${PROJ}/scripts/syntax_broken.gd`, `extends Node\n\nfunc broken(:\n\tpass\n`);
+writeFileSync(`${PROJ}/scenes/autoload_user.tscn`, `[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/uses_autoload.gd" id="1"]
+
+[node name="Hero" type="Node2D"]
+script = ExtResource("1")
+`);
+writeFileSync(`${PROJ}/scenes/guard_broken.tscn`, `[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/syntax_broken.gd" id="1"]
+
+[node name="Broken" type="Node2D"]
+script = ExtResource("1")
+`);
+
+// minimal valid PNG (RGBA) from a per-pixel color function
+function makePng(width, height, pixel) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (width * 4 + 1)] = 0;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b, a] = pixel(x, y);
+      raw.set([r, g, b, a], y * (width * 4 + 1) + 1 + x * 4);
+    }
+  }
+  const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = (buf) => { let c = 0xffffffff; for (const byte of buf) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const out = Buffer.alloc(8 + data.length + 4);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; ihdr[9] = 6;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
 mkdirSync(`${PROJ}/audio`, { recursive: true });
 writeFileSync(`${PROJ}/audio/theme.wav`, makeWav());
 
@@ -221,6 +271,41 @@ r = await callTool('instance_scene', { projectPath: PROJ, scenePath: 'scenes/mai
 // passes spuriously, this instance would still fail without a working import pass.
 check('run_import unblocks model loading (sanity)', !r.isError, r.text.slice(0, 300));
 await callTool('remove_node', { projectPath: PROJ, scenePath: 'scenes/main.tscn', nodePath: 'root/PreImportCheck', confirm: true });
+
+// ---- regression: editing a scene must never silently drop a script/resource ----
+// Autoloads only exist after the first frame; scripts using them failed to compile
+// during _init, loaded as script-less nodes, and were stripped on save.
+const fsg = await import('fs');
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/autoload_user.tscn', nodePath: 'root', properties: { position: [10, 10] } });
+const autoloadScene = fsg.readFileSync(`${PROJ}/scenes/autoload_user.tscn`, 'utf8');
+check('editing a scene whose script uses an autoload succeeds', !r.isError, r.text.slice(0, 300));
+check('...and keeps that script attached (no silent script loss)', autoloadScene.includes('uses_autoload.gd') && /^script = ExtResource/m.test(autoloadScene), autoloadScene);
+
+const brokenBefore = fsg.readFileSync(`${PROJ}/scenes/guard_broken.tscn`, 'utf8');
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/guard_broken.tscn', nodePath: 'root', properties: { position: [1, 1] } });
+check('editing a scene with a script that fails to compile is refused', r.isError && r.text.includes('fail to load') && r.text.includes('syntax_broken.gd'), r.text.slice(0, 300));
+check('...and leaves the scene file untouched', fsg.readFileSync(`${PROJ}/scenes/guard_broken.tscn`, 'utf8') === brokenBefore, '');
+r = await callTool('add_node', { projectPath: PROJ, scenePath: 'scenes/guard_broken.tscn', nodeType: 'Node2D', nodeName: 'X' });
+check('the upstream add_node tool is guarded too', r.isError && fsg.readFileSync(`${PROJ}/scenes/guard_broken.tscn`, 'utf8') === brokenBefore, r.text.slice(0, 200));
+
+// a texture added after the import pass has no import data yet
+fsg.mkdirSync(`${PROJ}/art`, { recursive: true });
+fsg.writeFileSync(`${PROJ}/art/late.png`, makePng(8, 8, () => [255, 0, 0, 255]));
+fsg.writeFileSync(`${PROJ}/scenes/late_texture.tscn`, `[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Texture2D" path="res://art/late.png" id="1"]
+
+[node name="Late" type="Node2D"]
+
+[node name="Pic" type="Sprite2D" parent="."]
+texture = ExtResource("1")
+`);
+const lateBefore = fsg.readFileSync(`${PROJ}/scenes/late_texture.tscn`, 'utf8');
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/late_texture.tscn', nodePath: 'root/Pic', properties: { position: [3, 3] } });
+check('editing a scene that references an unimported texture is refused', r.isError && r.text.includes('not imported yet') && fsg.readFileSync(`${PROJ}/scenes/late_texture.tscn`, 'utf8') === lateBefore, r.text.slice(0, 300));
+await callTool('run_import', { projectPath: PROJ, timeoutMs: 60000 });
+r = await callTool('set_node_properties', { projectPath: PROJ, scenePath: 'scenes/late_texture.tscn', nodePath: 'root/Pic', properties: { position: [3, 3] } });
+check('...and works once the texture is imported, keeping the texture', !r.isError && fsg.readFileSync(`${PROJ}/scenes/late_texture.tscn`, 'utf8').includes('late.png'), r.text.slice(0, 300));
 
 // ---- capture_screenshot ----
 // Needs a real GPU-rendered window (positioned off-screen) - --headless can't

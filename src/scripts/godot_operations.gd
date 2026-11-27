@@ -56,6 +56,11 @@ func _init():
     
     log_info("Executing operation: " + operation)
     
+    # Autoloads are only registered once the first frame has run. Scripts that
+    # reference them fail to compile if loaded earlier, and a scene re-saved
+    # with such a script silently loses it.
+    await process_frame
+    
     match operation:
         "create_scene":
             create_scene(params)
@@ -511,6 +516,8 @@ func add_node(params):
     if not scene:
         printerr("Failed to load scene: " + full_scene_path)
         quit(1)
+    if not guard_scene_dependencies(full_scene_path):
+        return
     
     if debug_mode:
         print("Scene loaded successfully")
@@ -628,6 +635,8 @@ func load_sprite(params):
     if not scene:
         printerr("Failed to load scene: " + full_scene_path)
         quit(1)
+    if not guard_scene_dependencies(full_scene_path):
+        return
     
     if debug_mode:
         print("Scene loaded successfully")
@@ -1036,6 +1045,11 @@ func resave_resources(params):
             continue
         
         # Load the scene
+        var dep_problems = scene_dependency_problems(scene_path)
+        if dep_problems.size() > 0:
+            error_count += 1
+            printerr("Skipping " + scene_path + " (resaving would drop dependencies that fail to load): " + "; ".join(dep_problems))
+            continue
         var scene = load(scene_path)
         if scene:
             if debug_mode:
@@ -1151,6 +1165,8 @@ func save_scene(params):
     if not scene:
         printerr("Failed to load scene: " + full_scene_path)
         quit(1)
+    if not guard_scene_dependencies(full_scene_path):
+        return
     
     if debug_mode:
         print("Scene loaded successfully")
@@ -1252,10 +1268,45 @@ func resolve_node(scene_root, node_path):
     return scene_root.get_node_or_null(p)
 
 # Load a scene file, or report a structured failure and return null
+# A scene that depends on something that fails to load (a script with a compile
+# error, a texture that was never imported, a missing file) loads with that
+# property silently null, and re-saving it would then drop the reference for
+# good. Detect that up front and refuse instead.
+func scene_dependency_problems(scene_path):
+    var problems = []
+    for dep in ResourceLoader.get_dependencies(scene_path):
+        var text = str(dep)
+        var at = text.rfind("res://")
+        if at == -1:
+            problems.append(text + " (path could not be resolved)")
+            continue
+        var res_path = text.substr(at)
+        var loaded = ResourceLoader.load(res_path)
+        if loaded == null:
+            if FileAccess.file_exists(res_path):
+                problems.append(res_path + " (fails to load: compile error, or not imported yet)")
+            else:
+                problems.append(res_path + " (file is missing)")
+        elif loaded is GDScript:
+            var abstract_script = loaded.has_method("is_abstract") and loaded.is_abstract()
+            if not loaded.can_instantiate() and not abstract_script:
+                problems.append(res_path + " (script has errors)")
+    return problems
+
+# Returns true when it is safe to load, edit, and re-save this scene
+func guard_scene_dependencies(scene_path):
+    var problems = scene_dependency_problems(scene_path)
+    if problems.size() == 0:
+        return true
+    fail_op("Failed to edit " + scene_path + ": it depends on resources that fail to load, and saving would silently drop them from the scene. Fix these first (check_scripts for script errors, run_import for unimported assets, validate_project for missing files): " + "; ".join(problems))
+    return false
+
 func load_scene_checked(scene_path):
     var full_path = normalize_res_path(scene_path)
     if not FileAccess.file_exists(full_path):
         fail_op("Scene file does not exist: " + full_path)
+        return null
+    if not guard_scene_dependencies(full_path):
         return null
     var scene = load(full_path)
     if not (scene is PackedScene):

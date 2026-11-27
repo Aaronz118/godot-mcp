@@ -181,6 +181,12 @@ justify it).
 `export_mesh_library`, `save_scene`, `get_uid`, `update_project_uids` — unchanged; see the
 [upstream README](https://github.com/Coding-Solo/godot-mcp) for details.
 
+## Safety
+
+- **Destructive operations require confirmation**: `remove_node` needs `confirm: true`, and `write_script` won't overwrite an existing file without `confirmOverwrite: true`.
+- **Scene edits never silently drop references.** Godot loads a scene whose script fails to compile (or whose texture isn't imported yet) with that property quietly null, and saving it would erase the reference for good. Before any scene is loaded for editing, every dependency is test-loaded; if any fails, the edit is refused and the file left untouched, with the culprits named (`check_scripts` for script errors, `run_import` for unimported assets, `validate_project` for missing files). This guard covers every scene-editing tool, including the upstream `add_node`, `load_sprite` and `save_scene`.
+- **Autoloads work.** Operations wait one frame before running so project autoloads are registered; without that, any script that touches an autoload singleton fails to compile mid-edit.
+
 ## Typical dev loop
 
 1. `run_import` — needed once after copying in any new asset (models, textures, audio); then `read_import_options` / `set_import_options` + `run_import` again to tune how it imports

@@ -1,6 +1,6 @@
 {
   "name": "godot-mcp",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "MCP server for interfacing with the Godot game engine. Fork of Coding-Solo/godot-mcp adding scene/script read-back, script editing with diffs, headless run verification, project validation, tilemap editing, signal wiring, scene editing, audio loading, 3D asset import/instancing, headless-adjacent screenshot capture, and import-settings editing.",
   "keywords": [
     "godot",
