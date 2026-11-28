@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="godot-mcp: let Claude read, edit, run and verify your Godot project" width="760">
+</p>
+
 # Godot MCP (MMORPG fork)
 
 A Model Context Protocol (MCP) server for working on a Godot 4.x project with an AI agent.
